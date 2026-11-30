@@ -135,14 +135,16 @@ test('activeInputHandler selects the input backend', () => {
   assert.equal(parseActiveInputHandler(join(sandbox, 'does-not-exist')), null)
 })
 
-test('Resources paths are harvested keyed without extension', () => {
+test('Resources paths are harvested keyed lower-case without extension', () => {
   const root = project('resources', {
     resources: ['Resources/Icons/Coin.png', 'Resources/Config/Game.asset', 'Packages/P/Resources/Nested/Thing.prefab'],
   })
   const found = collectResourcePaths(root)
-  assert.ok(found.has('Icons/Coin'))
-  assert.ok(found.has('Config/Game'))
-  assert.ok(found.has('Nested/Thing'), 'Packages Resources folders count too')
+  // Keys are lower-case for case-insensitive lookup; values keep the on-disk
+  // spelling so a wrong-case call site can be told apart from a missing asset.
+  assert.equal(found.get('icons/coin'), 'Icons/Coin')
+  assert.equal(found.get('config/game'), 'Config/Game')
+  assert.equal(found.get('nested/thing'), 'Nested/Thing')
 })
 
 test('aware tags resolve, unknown ones are reported', () => {
@@ -220,7 +222,38 @@ test('missing Resources assets are reported', () => {
   })
   const report = scanProjectRefs(root)
   assert.equal(report.problems.length, 1)
-  assert.match(report.problems[0].message, /has no asset/)
+  assert.match(report.problems[0].message, /no asset at Resources path "Icons\/Missing"/)
+})
+
+test('a Resources path with the wrong case is a case mismatch, not a miss', () => {
+  // Works in the editor on Windows, fails on a case-sensitive player. Upstream
+  // reports it with its own wording rather than "no asset".
+  const root = project('refs-resource-case', {
+    resources: ['Resources/UI/VolumetricHeader.png'],
+    scripts: { 'A.cs': 'class A { void M() { Resources.Load("ui/volumetricheader"); } }' },
+  })
+  const report = scanProjectRefs(root)
+  assert.equal(report.problems.length, 1)
+  assert.match(report.problems[0].message, /case-mismatches "UI\/VolumetricHeader"/)
+  assert.match(report.problems[0].message, /breaks on case-sensitive platforms/)
+})
+
+test('LoadAll on a Resources folder needs no exact file', () => {
+  const root = project('refs-resource-folder', {
+    resources: ['Resources/Icons/Coin.png'],
+    scripts: { 'A.cs': 'class A { void M() { Resources.LoadAll("Icons"); } }' },
+  })
+  assert.equal(scanProjectRefs(root).problems.length, 0)
+})
+
+test('a missing Resources path suggests the closest asset', () => {
+  const root = project('refs-resource-typo', {
+    resources: ['Resources/Icons/Coin.png'],
+    scripts: { 'A.cs': 'class A { void M() { Resources.Load("Icons/Coinn"); } }' },
+  })
+  const report = scanProjectRefs(root)
+  assert.equal(report.problems.length, 1)
+  assert.match(report.problems[0].message, /\(closest: "Icons\/Coin"\)/)
 })
 
 test('commented-out references are not reported', () => {

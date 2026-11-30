@@ -17,6 +17,9 @@
 - **歧义路径按官方规则拒绝**：Windows 上 `C:foo`（盘符相对）与 `\foo` / `/foo`（无盘符的 rooted 路径）
   不再依赖进程当前目录去猜，按官方 `resolve_workspace_path` 报
   `Ambiguous path '…': use a workspace-relative path or a fully absolute path`。
+- **Resources 路径校验补齐大小写与近似建议**（对应官方 `scan_project_refs`）：索引改为小写键、保留磁盘原文；
+  命中但大小写不同报 `case-mismatches "…" (breaks on case-sensitive platforms)`，`LoadAll("文件夹")`
+  只要目录下有资源即通过，完全 miss 时给出 `(closest: "…")`，不再一律报 `has no asset`。
 - **`code_diagnostics` 补上 `[SerializeReference]` 类型检查**（对应官方 `check_managed_reference_types`）：
   资产索引新增 `managed_refs` 表（schema v2，逐文档解析 `references: RefIds` 的 `class` / `ns` / `asm`），
   源文件扫描 C# 声明、按 asmdef / asmref 判定 assembly、认 `[MovedFrom]`。改类名没加 `[MovedFrom]`、
@@ -27,6 +30,12 @@
 
 #### 修复
 
+- **legacy csproj 不再被误判为未 restore**：没有 Sdk、`BaseIntermediateOutputPath`、`PackageReference`
+  或 `packages.config` 的旧式工程本就不会生成 `project.assets.json`，现在不再把它的缺失当成
+  `restored: false`，避免每条干净诊断都附带 “run dotnet restore” 的假警告，也不再为它白跑一次 restore。
+- **restore 默认 `-m:1`**：限制 MSBuild 只起一个节点，防止受限环境按核数起满节点后卡到超时；
+  已用本机 .NET SDK 实测 `dotnet restore -m:1` 正常。路径参数保持数组传递，含空格路径由 Node 自动加引号，
+  此前 MSB1008 的根因是一次传多个 csproj，与空格无关。
 - **`code_diagnostics` 两个作用域都不可用**：file 作用域调用了没导入的 `formatProjectRefsSection`，
   任何文件查询都在拼结果时抛 `ReferenceError`；workspace 作用域把 `member` 送成 `null`，而输出 schema
   声明它是 string，注册表在答案到达模型之前就以 `invalid output` 拒收。现在 file 作用域照常附上字符串引用段，

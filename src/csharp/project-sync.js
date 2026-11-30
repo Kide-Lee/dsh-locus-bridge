@@ -17,7 +17,7 @@
 // a large project) and is only attempted when the editor is not connected.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 
 import { withClient, openEditSession, connectedClient } from '../client-pool.js'
 import { executeSnippet } from '../execute.js'
@@ -768,10 +768,40 @@ export function candidateAssetPaths(root, csprojPath) {
 }
 
 /**
+ * Whether restoring this project can produce `project.assets.json`.
+ *
+ * A legacy, hand-written csproj with no Sdk, no `BaseIntermediateOutputPath`
+ * and no package references (no `PackageReference`, no `packages.config`) is
+ * never restored by NuGet's assets-file path. Treating its missing
+ * `project.assets.json` as "unrestored" makes every clean diagnostics answer
+ * carry a false "run dotnet restore" caveat — and `ensureRestored` pays for a
+ * restore that cannot change the answer.
+ *
+ * SDK-style projects restore even with zero packages, and Unity's generated
+ * projects opt into a custom `BaseIntermediateOutputPath`; both still count as
+ * restorable.
+ */
+function restoreApplies(csprojPath) {
+  let text
+  try {
+    text = readFileSync(csprojPath, 'utf8')
+  } catch {
+    // Unreadable project file: keep the strict answer rather than skipping a
+    // restore the compiler might need.
+    return true
+  }
+  if (/<Project\b[^>]*\bSdk\s*=/i.test(text) || /<Sdk\b/i.test(text)) return true
+  if (/<BaseIntermediateOutputPath>/i.test(text)) return true
+  if (/<PackageReference\b/i.test(text)) return true
+  return existsSync(join(dirname(csprojPath), 'packages.config'))
+}
+
+/**
  * Whether every project in the workspace has restore artifacts.
  *
  * "Some project restored" is not enough: the compiler provider loads the whole
- * solution, and a single unrestored project makes its diagnostics empty.
+ * solution, and a single unrestored project makes its diagnostics empty. A
+ * project that has nothing to restore counts as ready rather than as a failure.
  */
 export function projectIsRestored(root) {
   let projects
@@ -781,7 +811,10 @@ export function projectIsRestored(root) {
     return false
   }
   if (projects.length === 0) return false
-  return projects.every((csproj) => candidateAssetPaths(root, csproj).some((assets) => existsSync(assets)))
+  return projects.every((csproj) => {
+    if (!restoreApplies(csproj)) return true
+    return candidateAssetPaths(root, csproj).some((assets) => existsSync(assets))
+  })
 }
 
 /**
@@ -809,7 +842,13 @@ export async function ensureRestored(
   const restoreArgs = targets.solution ? [targets.solution] : projects
   const { spawn } = await import('node:child_process')
   const runRestore = (args) => new Promise((resolve) => {
-    const child = spawn(dotnetProgram, ['restore', ...args], {
+    // `-m:1` keeps MSBuild to one node: a sandboxed or small host that starts a
+    // node per core can stall the restore past the timeout, and the parallel
+    // sweep buys nothing for the Unity-shaped projects this restores. Arguments
+    // stay an array (never a hand-built command line): Node quotes a path with
+    // spaces itself, and the MSB1008 this used to hit came from passing several
+    // projects at once, not from spaces in the path.
+    const child = spawn(dotnetProgram, ['restore', ...args, '-m:1'], {
       cwd: root,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,

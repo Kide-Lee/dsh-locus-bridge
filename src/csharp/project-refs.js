@@ -179,6 +179,11 @@ export function parseActiveInputHandler(root) {
  *
  * `Resources.Load("Foo/Bar")` resolves to `<any>/Resources/Foo/Bar.<ext>`, so
  * the keys are the paths *after* `Resources/` with the extension stripped.
+ *
+ * Keys are lower-cased and values keep the on-disk spelling, matching upstream
+ * `collect_resources_under`: that is what lets a lookup tell "missing" apart
+ * from "present, but the call site uses the wrong case" — the latter compiles
+ * and works on Windows, then fails on a case-sensitive player.
  */
 export function collectResourcePaths(root) {
   const resources = new Map()
@@ -232,7 +237,8 @@ function harvestResources(dir, prefix, out, tick) {
     // Unity strips the extension for Resources.Load; `.meta` files are not assets.
     if (entry.name.endsWith('.meta')) continue
     const stem = key.replace(/\.[^.]+$/, '')
-    if (!out.has(stem)) out.set(stem, full)
+    const lower = stem.toLowerCase()
+    if (!out.has(lower)) out.set(lower, stem)
   }
 }
 
@@ -429,11 +435,50 @@ export function scanProjectRefs(root, targetFile = null) {
         }
       }
       for (const match of line.matchAll(RESOURCES_PATTERN)) {
+        // Upstream trims slashes and treats an empty path as "load everything".
+        const value = match[1].replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
+        if (value === '') continue
         counts.resources += 1
-        const value = match[1]
-        const key = value.replaceAll('\\', '/')
-        if (resources.has(key)) continue
-        push(display, lineNo, `Resources path "${value}" has no asset`)
+        const key = value.toLowerCase()
+        const original = resources.get(key)
+        if (original !== undefined) {
+          // Present, but spelled with different case: works on Windows and the
+          // editor, fails on a case-sensitive player. Upstream reports that
+          // distinctly from a missing asset.
+          if (original !== value) {
+            push(
+              display,
+              lineNo,
+              `resource path "${value}" case-mismatches "${original}" (breaks on case-sensitive platforms)`,
+            )
+          }
+          continue
+        }
+        // `LoadAll("Folder")` is valid when any asset sits under that folder.
+        const folderPrefix = `${key}/`
+        let isFolder = false
+        for (const candidate of resources.keys()) {
+          if (candidate.startsWith(folderPrefix)) {
+            isFolder = true
+            break
+          }
+        }
+        if (isFolder) continue
+        // Upstream offers the closest stem (case-insensitive first, then edit
+        // distance) so a typo is actionable instead of just "missing".
+        const entries = [...resources.values()]
+        const stemOf = (path) => path.slice(path.lastIndexOf('/') + 1)
+        const queryStem = stemOf(value)
+        let suggestion = entries.find((path) => stemOf(path).toLowerCase() === queryStem.toLowerCase())
+        if (suggestion === undefined) {
+          const closestStem = closestMatch(entries.map(stemOf), queryStem)
+          if (closestStem !== null) suggestion = entries.find((path) => stemOf(path) === closestStem)
+        }
+        push(
+          display,
+          lineNo,
+          `no asset at Resources path "${value}"${suggestion === undefined ? '' : ` (closest: "${suggestion}")`}`,
+        )
       }
       for (const match of line.matchAll(INPUT_PATTERN)) {
         counts.axes += 1

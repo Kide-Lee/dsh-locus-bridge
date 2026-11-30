@@ -352,10 +352,10 @@ test('stripProjectFromSolution returns null when the project is absent', () => {
   assert.equal(stripProjectFromSolution('nothing here', 'x.csproj'), null)
 })
 
-test('projectIsRestored requires obj/project.assets.json beside a csproj', () => {
+test('projectIsRestored requires obj/project.assets.json beside a restorable csproj', () => {
   const root = join(sandbox, 'restore-check')
   mkdirSync(root, { recursive: true })
-  writeFileSync(join(root, 'G.csproj'), '<Project/>')
+  writeFileSync(join(root, 'G.csproj'), '<Project Sdk="Microsoft.NET.Sdk" />')
   assert.equal(projectIsRestored(root), false, 'no obj directory yet')
   // The generated files dotnet writes before the assets file are not enough:
   // without project.assets.json the compiler provider stays silent.
@@ -364,6 +364,22 @@ test('projectIsRestored requires obj/project.assets.json beside a csproj', () =>
   assert.equal(projectIsRestored(root), false)
   writeFileSync(join(root, 'obj', 'project.assets.json'), '{}')
   assert.equal(projectIsRestored(root), true)
+})
+
+test('a legacy csproj with nothing to restore is not reported unrestored', () => {
+  // No Sdk, no BaseIntermediateOutputPath, no package references: NuGet never
+  // writes project.assets.json for this shape, so "unrestored" would put a
+  // false "run dotnet restore" caveat on every clean diagnostics answer.
+  const root = join(sandbox, 'legacy-restore')
+  mkdirSync(root, { recursive: true })
+  writeFileSync(
+    join(root, 'Game.csproj'),
+    '<Project ToolsVersion="4.0"><Import Project="$(MSBuildToolsPath)\\Microsoft.CSharp.targets" /></Project>',
+  )
+  assert.equal(projectIsRestored(root), true)
+  // A restorable project in the same workspace still has to be restored.
+  writeFileSync(join(root, 'Other.csproj'), '<Project Sdk="Microsoft.NET.Sdk" />')
+  assert.equal(projectIsRestored(root), false)
 })
 
 test('projectIsRestored is false for a directory with no csproj', () => {
