@@ -7,8 +7,16 @@
 #### 与 Locus 官方对齐
 
 - **`code_diagnostics` 补上字符串引用校验**（对应官方 `scan_project_refs`）：标签、层、构建设置里的场景、
-  Resources 路径、旧版 Input 轴这些「能编译、运行期才炸」的字符串，现在在诊断之后单列一段，
-  file 作用域只看该文件，workspace 作用域看全工程。
+  Resources 路径、旧版 Input 轴这些「能编译、运行期才炸」的字符串，现在在诊断之后单列一段；
+  file 作用域只看该文件，workspace 作用域与官方一致不做这项检查。
+- **字符串引用段的上限与官方一致**：问题收集不再在 40 条处截断（那样会把 `N problems` 这个总数本身少报），
+  改为收集全部、渲染时取前 50 行并注明 `showing first 50`，与官方 `push_project_refs_section` 相同。
+- **`code_diagnostics` 的正文格式与官方一致**：摘要行改为官方措辞（`N diagnostics in <scope>: E errors,
+  W warnings …`，截断提示并入摘要行），诊断按文件分组、每条为 `line:col severity code: message`，
+  不再输出每行都带全路径的扁平列表。
+- **歧义路径按官方规则拒绝**：Windows 上 `C:foo`（盘符相对）与 `\foo` / `/foo`（无盘符的 rooted 路径）
+  不再依赖进程当前目录去猜，按官方 `resolve_workspace_path` 报
+  `Ambiguous path '…': use a workspace-relative path or a fully absolute path`。
 - **`code_diagnostics` 补上 `[SerializeReference]` 类型检查**（对应官方 `check_managed_reference_types`）：
   资产索引新增 `managed_refs` 表（schema v2，逐文档解析 `references: RefIds` 的 `class` / `ns` / `asm`），
   源文件扫描 C# 声明、按 asmdef / asmref 判定 assembly、认 `[MovedFrom]`。改类名没加 `[MovedFrom]`、
@@ -19,6 +27,13 @@
 
 #### 修复
 
+- **`code_diagnostics` 两个作用域都不可用**：file 作用域调用了没导入的 `formatProjectRefsSection`，
+  任何文件查询都在拼结果时抛 `ReferenceError`；workspace 作用域把 `member` 送成 `null`，而输出 schema
+  声明它是 string，注册表在答案到达模型之前就以 `invalid output` 拒收。现在 file 作用域照常附上字符串引用段，
+  workspace 作用域直接省略 `member`（该作用域没有单个文件可谈编译集归属）。
+- **`file_path` 重复工程目录时只报「找不到文件」**：`project_path` 已经是工程根，而 `file_path` 又带上工程目录名
+  （`Tower of Babel/Assets/...`）会拼成双份路径。丢掉这一段就能读到时，错误信息现在直接给出应传的
+  `Assets/...` 相对路径，而不是让人对着双份路径猜。
 - **下载卡死**：原来是一个 20 分钟的整体墙钟计时器，慢而稳的链路会被误杀，卡住的连接反而要等满 20 分钟。
   现在改成两条时钟——30 秒没有任何数据块即判失败，另有 60 分钟总上限兜住「一点点往外挤」的服务器。
   官方的 `download_to_file` **完全没有超时**（靠状态栏进度让卡顿可见），工具调用没有这个通道，所以保留超时但不照搬。

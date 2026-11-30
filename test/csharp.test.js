@@ -43,6 +43,7 @@ import {
   formatReferences,
   formatSymbols,
   isUnityManagedCsharp,
+  resolveSourcePath,
   severityLabel,
   severityRank,
   symbolKindName,
@@ -57,7 +58,7 @@ import {
   projectIsRestored,
   stripProjectFromSolution,
 } from '../src/csharp/project-sync.js'
-import { csharpToolDefinitions, csharpToolNames, renderDiagnostics } from '../src/csharp/tools.js'
+import { csharpToolDefinitions, csharpToolNames, diagnosticsSummary, renderDiagnostics } from '../src/csharp/tools.js'
 import {
   ANALYZER_PROPS_MARKER,
   analyzerPropsContent,
@@ -459,12 +460,47 @@ test('formatDiagnostics filters by severity and summarises counts', () => {
     ],
   }
   const warnings = formatDiagnostics(result, { minSeverity: 'warning' })
-  assert.match(warnings, /2 C# diagnostic\(s\): 1 error, 1 warning/)
+  assert.match(warnings, /2 diagnostics in Assets\/A\.cs: 1 error, 1 warning/)
   assert.doesNotMatch(warnings, /IDE0002/)
   const errors = formatDiagnostics(result, { minSeverity: 'error' })
-  assert.match(errors, /1 C# diagnostic\(s\): 1 error/)
+  assert.match(errors, /1 diagnostic in Assets\/A\.cs: 1 error/)
   const clean = formatDiagnostics({ ...result, diagnostics: [] }, { minSeverity: 'warning' })
-  assert.match(clean, /No C# diagnostics at or above 'warning'/)
+  assert.match(clean, /No error\/warning diagnostics in Assets\/A\.cs\./)
+})
+
+test('diagnostics are grouped under their file like upstream', () => {
+  // Upstream prints the path once and indents its diagnostics beneath it; the
+  // previous port emitted one flat `path:line:col` line per diagnostic.
+  const text = formatDiagnostics(
+    {
+      scope: 'workspace',
+      diagnostics: [
+        { path: 'Assets/A.cs', line: 1, column: 2, severity: 2, code: 'CS1', message: 'first' },
+        { path: 'Assets/A.cs', line: 4, column: 5, severity: 1, code: 'CS2', message: 'second' },
+        { path: 'Assets/B.cs', line: 7, column: 8, severity: 1, code: 'CS3', message: 'third' },
+      ],
+    },
+    { minSeverity: 'warning' },
+  )
+  assert.match(text, /^3 diagnostics in workspace: 2 errors, 1 warning\n\n/)
+  assert.match(
+    text,
+    /Assets\/A\.cs\n  1:2 warning CS1: first\n  4:5 error CS2: second\n\nAssets\/B\.cs\n  7:8 error CS3: third\n/,
+  )
+})
+
+test('max_results truncation is announced in the summary line', () => {
+  const diagnostics = Array.from({ length: 3 }, (_, index) => ({
+    path: 'Assets/A.cs',
+    line: index + 1,
+    column: 1,
+    severity: 1,
+    code: 'CS1',
+    message: 'm',
+  }))
+  const text = formatDiagnostics({ scope: 'workspace', diagnostics }, { minSeverity: 'error', maxResults: 2 })
+  assert.match(text, /3 diagnostics in workspace: 3 errors, 0 warnings \(showing first 2\)/)
+  assert.equal(text.split('\n').filter((line) => line.startsWith('  ')).length, 2)
 })
 
 // ─── tool surface ───────────────────────────────────────────────────────────
@@ -559,6 +595,82 @@ test('renderDiagnostics keeps the sections a compact text left out', () => {
   // A section already inside the primary text is not repeated.
   const once = renderDiagnostics({ text: 'x\nProject string refs: all 2 resolve', project_refs: '\nProject string refs: all 2 resolve' })
   assert.equal(once.match(/Project string refs/g).length, 1)
+})
+
+test('a file_path that repeats the project folder names the corrected path', () => {
+  // Reported live: `project_path` plus the same folder prefix inside
+  // `file_path` concatenates into a doubled path, and the bare "File not found"
+  // does not reveal that the path was resolved against the project root twice.
+  const project = join(sandbox, 'Path Project')
+  const source = join(project, 'Assets/Scripts/A.cs')
+  mkdirSync(join(source, '..'), { recursive: true })
+  writeFileSync(source, 'class A {}')
+  assert.equal(resolveSourcePath(project, 'Assets/Scripts/A.cs'), source)
+  assert.equal(resolveSourcePath(project, source), source)
+  assert.throws(
+    () => resolveSourcePath(project, 'Path Project/Assets/Scripts/A.cs'),
+    /drop the leading `Path Project\/` and use `Assets\/Scripts\/A\.cs`/,
+  )
+  assert.throws(() => resolveSourcePath(project, 'Assets/Missing.cs'), /File not found: .*Assets.Missing\.cs/)
+})
+
+test('a drive-relative or drive-less rooted file_path is refused, not guessed', { skip: process.platform !== 'win32' }, () => {
+  // Upstream `resolve_workspace_path` rejects these instead of resolving them
+  // against ambient drive state; the port used to treat `C:foo` as a relative
+  // path and `\foo` as absolute, both depending on the process's cwd.
+  const project = join(sandbox, 'Ambiguous Paths')
+  mkdirSync(join(project, 'Assets'), { recursive: true })
+  assert.throws(() => resolveSourcePath(project, 'C:Assets/A.cs'), /Ambiguous path 'C:Assets\/A\.cs'/)
+  assert.throws(() => resolveSourcePath(project, '\\Assets/A.cs'), /Ambiguous path/)
+  assert.throws(() => resolveSourcePath(project, '/Assets/A.cs'), /Ambiguous path/)
+})
+
+test('code_diagnostics output satisfies its declared schema in both scopes', () => {
+  // Regression: file scope called `formatProjectRefsSection` without importing
+  // it, so every file query died with a ReferenceError; workspace scope sent
+  // `member: null` where the schema declares a string, which the registry
+  // rejects as "invalid output" before the answer reaches the model.
+  const fileResult = {
+    scope: 'file',
+    file: 'Assets/A.cs',
+    diagnostics: [{ path: 'Assets/A.cs', line: 3, column: 5, severity: 1, code: 'CS0103', message: 'x' }],
+    restored: true,
+    member: 'member',
+    projectRefs: {
+      counts: { tags: 0, layers: 0, scenes: 0, resources: 0, axes: 0 },
+      problems: [{ path: 'Assets/A.cs', line: 4, message: 'tag "Nope" is not defined' }],
+      filesCapped: false,
+      unvalidatedAxes: 0,
+    },
+    managedTypes: '',
+    providersReady: true,
+  }
+  const file = diagnosticsSummary(fileResult, { scope: 'file' })
+  assert.equal(file.member, 'member')
+  assert.equal(typeof file.project_refs, 'string')
+  assert.match(file.project_refs, /tag "Nope"/)
+  assert.equal(file.errors, 1)
+  assert.equal(file.total, 1)
+
+  // Workspace scope has no single file, so it must omit `member` rather than
+  // send the null the output schema cannot represent.
+  const workspace = diagnosticsSummary(
+    { scope: 'workspace', file: null, diagnostics: [], restored: true, managedTypes: '' },
+    { scope: 'workspace' },
+  )
+  assert.equal(Object.hasOwn(workspace, 'member'), false)
+  assert.equal(workspace.project_refs, '')
+  assert.equal(workspace.total, 0)
+
+  const definition = csharpToolDefinitions.find((entry) => entry.name === 'code_diagnostics')
+  const expectedType = { string: 'string', integer: 'number', boolean: 'boolean' }
+  for (const value of [file, workspace]) {
+    for (const [key, entry] of Object.entries(value)) {
+      const spec = definition.output.schema.properties[key]
+      assert.ok(spec, `${key} is not declared in the output schema`)
+      assert.equal(typeof entry, expectedType[spec.type], `${key} must be a ${spec.type}`)
+    }
+  }
 })
 
 test('code_diagnostics rejects a misspelled scope or severity', async () => {

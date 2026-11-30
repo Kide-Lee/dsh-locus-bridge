@@ -277,3 +277,32 @@ test('a problem report lists path and line', () => {
   })
   assert.match(text, /Assets\/A\.cs:7/)
 })
+
+test('problem collection is not capped while reporting', () => {
+  // Upstream collects every problem and caps only the rendered list; capping
+  // while collecting under-reports the total, which is what the caller triages
+  // from. 45 is above the old 40 cap so the regression is visible.
+  const root = project('refs-many', {
+    tagManager: TAG_MANAGER,
+    scripts: {
+      'A.cs': `class A { void M() {\n${'  gameObject.CompareTag("Missing");\n'.repeat(45)}} }`,
+    },
+  })
+  const report = scanProjectRefs(root)
+  assert.equal(report.counts.tags, 45)
+  assert.equal(report.problems.length, 45)
+})
+
+test('the section shows at most 50 problems but reports the full count', () => {
+  const problems = Array.from({ length: 55 }, (_, index) => ({
+    path: 'Assets/A.cs',
+    line: index + 1,
+    message: 'unknown tag "Missing"',
+  }))
+  const text = formatProjectRefsSection({
+    counts: { tags: 55, layers: 0, scenes: 0, resources: 0, axes: 0 },
+    problems,
+  })
+  assert.match(text, /55 problems, showing first 50/)
+  assert.equal(text.split('\n').filter((line) => line.startsWith('  Assets/')).length, 50)
+})

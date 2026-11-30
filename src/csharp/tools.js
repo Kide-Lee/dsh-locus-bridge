@@ -26,6 +26,7 @@ import {
   workspaceDiagnostics,
 } from './queries.js'
 import { assetsRoot } from './assets.js'
+import { formatProjectRefsSection } from './project-refs.js'
 import { formatDownloadStatus, watchDownload } from './lsp-pool.js'
 import { resolveProjectRoot } from '../args.js'
 
@@ -374,22 +375,41 @@ const codeDiagnostics = {
       const result = scope === 'workspace'
         ? await workspaceDiagnostics(root, { signal: exec.signal })
         : await fileDiagnostics(root, { filePath, signal: exec.signal })
-      const text = formatDiagnostics(result, { minSeverity, maxResults: args.max_results })
-      const threshold = severityRank(minSeverity)
-      const visible = result.diagnostics.filter((entry) => entry.severity <= threshold)
       return note({
-        text,
-        scope,
-        errors: visible.filter((entry) => entry.severity === 1).length,
-        warnings: visible.filter((entry) => entry.severity === 2).length,
-        total: visible.length,
-        project_refs: result.projectRefs ? formatProjectRefsSection(result.projectRefs) : '',
-        managed_types: result.managedTypes ?? '',
-        member: result.member ?? null,
-        providers_ready: result.providersReady !== false,
+        text: formatDiagnostics(result, { minSeverity, maxResults: args.max_results }),
+        ...diagnosticsSummary(result, { scope, minSeverity }),
       })
     })
   },
+}
+
+/**
+ * The structured half of a `code_diagnostics` result.
+ *
+ * `member` is the one scope-dependent field: only file scope knows whether the
+ * file sits in a project's compile set, and the output schema declares it as a
+ * string, so workspace scope omits it rather than sending `null` — a null there
+ * fails the registry's output validation, which wraps every failure as
+ * `invalid output` and hides the diagnostics the query did produce.
+ *
+ * `project_refs` is formatted here as a string because the output schema
+ * declares a string; `formatDiagnostics` already appends the same section to
+ * `text`, so `renderDiagnostics` only appends it when the primary text left it
+ * out.
+ */
+export function diagnosticsSummary(result, { scope, minSeverity = 'warning' } = {}) {
+  const threshold = severityRank(minSeverity)
+  const visible = result.diagnostics.filter((entry) => entry.severity <= threshold)
+  return {
+    scope,
+    errors: visible.filter((entry) => entry.severity === 1).length,
+    warnings: visible.filter((entry) => entry.severity === 2).length,
+    total: visible.length,
+    project_refs: result.projectRefs ? formatProjectRefsSection(result.projectRefs) : '',
+    managed_types: result.managedTypes ?? '',
+    ...(typeof result.member === 'string' && result.member !== '' ? { member: result.member } : {}),
+    providers_ready: result.providersReady !== false,
+  }
 }
 
 /**

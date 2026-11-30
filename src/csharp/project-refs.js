@@ -38,9 +38,17 @@ const BUILTIN_LAYERS = new Map([
   [5, 'UI'],
 ])
 
-/** Caps that match upstream (`MAX_SOURCE_FILES`, `MAX_PROBLEMS`). */
+/**
+ * File-scan cap that matches upstream's `MAX_SOURCE_FILES`.
+ *
+ * Findings themselves are collected in full: upstream reports the real problem
+ * count and only truncates the *rendered* list (50 lines), so a cap while
+ * collecting would under-report `N problems` — the number the caller decides
+ * to fix from.
+ */
 const MAX_SOURCE_FILES = 5000
-const MAX_PROBLEMS = 40
+/** Upstream's display cap (`push_project_refs_section(..., 50)`). */
+const MAX_SHOWN_PROBLEMS = 50
 
 /** Read `ProjectSettings/<name>` as text, or null. */
 function readSetting(root, name) {
@@ -333,7 +341,6 @@ export function scanProjectRefs(root, targetFile = null) {
   let filesCapped = false
 
   const push = (path, line, message) => {
-    if (problems.length >= MAX_PROBLEMS) return
     problems.push({ path, line, message })
   }
 
@@ -461,9 +468,11 @@ export function scanProjectRefs(root, targetFile = null) {
  * Mirrors upstream `push_project_refs_section`: a scan that looked at nothing
  * and found nothing says nothing, but one that found a problem while counting
  * zero references still reports it (the empty-string early return used to drop
- * exactly that case), and references it could not validate are named.
+ * exactly that case), and references it could not validate are named. Upstream
+ * renders at most 50 problem lines while reporting the full count; so does this,
+ * because the count is what the caller triages from.
  */
-export function formatProjectRefsSection(report, maxProblems = 40) {
+export function formatProjectRefsSection(report, maxProblems = MAX_SHOWN_PROBLEMS) {
   const { counts, problems } = report
   const total = counts.tags + counts.layers + counts.scenes + counts.resources + counts.axes
   if (total === 0 && problems.length === 0) return ''

@@ -11,7 +11,7 @@
 // own section; neither is merged into the diagnostics list.
 
 import { readFileSync } from 'node:fs'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { basename, isAbsolute, relative, resolve } from 'node:path'
 
 import { fileUriToPath, locateSymbol, pathToFileUri } from './lsp-protocol.js'
 import { fileInProject, readProjectIncludes } from './project-sync.js'
@@ -82,16 +82,69 @@ export function displayPath(root, path) {
   return normalized
 }
 
-function resolveSourcePath(root, filePath) {
+/**
+ * Windows paths that are neither workspace-relative nor fully absolute.
+ *
+ * `C:foo` is drive-relative and resolves against that drive's ambient cwd;
+ * `\foo` and `/foo` are rooted without a drive. Upstream's
+ * `resolve_workspace_path` refuses both rather than resolving them against
+ * state the agent cannot see (a sibling checkout's cwd), and this port matches
+ * that on Windows. On POSIX those spellings are ordinary relative names, so
+ * upstream — and this function — leave them alone.
+ */
+function isAmbiguousWindowsPath(candidate) {
+  if (process.platform !== 'win32') return false
+  if (/^[A-Za-z]:/.test(candidate)) return !/^[A-Za-z]:[\\/]/.test(candidate)
+  // A UNC share (`\\server\share`) is fully absolute; a single leading slash
+  // or backslash is not.
+  return /^[\\/]/.test(candidate) && !candidate.startsWith('\\\\')
+}
+
+/**
+ * Resolve a `file_path` against the project root and prove the file exists.
+ *
+ * `file_path` is project-relative (or absolute), and a path that repeats the
+ * project folder — `Tower of Babel/Assets/Scripts/A.cs` when `project_path` is
+ * already `.../Tower of Babel` — doubles it into a path that cannot exist. The
+ * plain "File not found" for that double path reads like the file is missing,
+ * so when dropping the repeated first segment makes it resolve, the error names
+ * the corrected value instead.
+ */
+export function resolveSourcePath(root, filePath) {
   const candidate = String(filePath ?? '').trim()
   if (!candidate) throw new Error('file_path is required')
-  const absolute = isAbsolute(candidate) ? candidate : resolve(root, candidate)
-  try {
-    readFileSync(absolute)
-  } catch {
-    throw new Error(`File not found: ${absolute}`)
+  if (isAmbiguousWindowsPath(candidate)) {
+    throw new Error(
+      `Ambiguous path '${candidate}': use a workspace-relative path or a fully absolute path`,
+    )
   }
-  return absolute
+  if (isAbsolute(candidate)) {
+    if (!readable(candidate)) throw new Error(`File not found: ${candidate}`)
+    return candidate
+  }
+  const absolute = resolve(root, candidate)
+  if (readable(absolute)) return absolute
+  const segments = candidate.split(/[\\/]+/).filter((segment) => segment !== '' && segment !== '.')
+  const rootName = basename(resolve(root))
+  if (segments.length > 1 && segments[0].toLowerCase() === rootName.toLowerCase()) {
+    const corrected = segments.slice(1).join('/')
+    if (readable(resolve(root, corrected))) {
+      throw new Error(
+        `File not found: ${absolute} — file_path is resolved relative to project_path, so drop the leading ` +
+          `\`${rootName}/\` and use \`${corrected}\`.`,
+      )
+    }
+  }
+  throw new Error(`File not found: ${absolute}`)
+}
+
+function readable(path) {
+  try {
+    readFileSync(path)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** The one C#-file gate upstream applies (`is_unity_managed_csharp_file`). */
@@ -581,54 +634,92 @@ export async function workspaceDiagnostics(root, { ...options }) {
   )
 }
 
+/**
+ * Severity wording of upstream's empty-result line: the threshold's name, not a
+ * message. `hint` maps to an empty string because upstream's match arm does the
+ * same (`_ => ""`), which is why a hint-level clean answer reads `No  diagnostics`.
+ */
+function thresholdLabel(threshold) {
+  switch (threshold) {
+    case 1:
+      return 'error'
+    case 2:
+      return 'error/warning'
+    case 3:
+      return 'error/warning/info'
+    default:
+      return ''
+  }
+}
+
+/**
+ * The model-facing diagnostics text.
+ *
+ * Format follows upstream `format_code_diagnostic_output`: a summary line with
+ * the counts and `(showing first N)`, then one path line per file with its
+ * diagnostics indented beneath it. The port keeps upstream's caveats-as-suffix
+ * shape but adds the reasons this client can see that Roslyn could not have
+ * answered (providers not registered, no restore artifacts, file outside every
+ * compile set): an empty list is only an all-clear when none of those apply.
+ */
 export function formatDiagnostics(result, { minSeverity = 'warning', maxResults = 100 } = {}) {
   const threshold = severityRank(minSeverity) ?? 2
-  const filtered = result.diagnostics.filter((entry) => entry.severity <= threshold)
+  const matching = result.diagnostics.filter((entry) => entry.severity <= threshold)
   // File scope carries string-reference findings; they are not Roslyn
   // diagnostics, so they are appended rather than counted in the summary.
   const refsSection = (result.projectRefs ? formatProjectRefsSection(result.projectRefs) : '') + (result.managedTypes ?? '')
-  if (filtered.length === 0) {
-    const where = result.scope === 'file' ? result.file : 'the workspace'
-    // Upstream reports how many diagnostics were suppressed by the threshold:
-    // "no problems" and "nothing above your threshold" are different answers.
-    const belowThreshold = result.diagnostics.filter((entry) => entry.severity > threshold).length
-    const suppressed = belowThreshold > 0 ? ` (${belowThreshold} below the severity threshold.)` : ''
+  const scopeLabel = result.scope === 'file' ? result.file : 'workspace'
+  // Upstream reports how many diagnostics were suppressed by the threshold:
+  // "no problems" and "nothing above your threshold" are different answers.
+  const belowThreshold = result.diagnostics.filter((entry) => entry.severity > threshold).length
+  const suppressed = belowThreshold > 0 ? ` (${belowThreshold} below the severity threshold.)` : ''
+  if (matching.length === 0) {
+    const clean = `No ${thresholdLabel(threshold)} diagnostics in ${scopeLabel}.${suppressed}`
     // Caveats qualify a clean-looking answer; they never replace one. Upstream
     // prints "No … diagnostics in <scope>." and appends its sections, and this
     // client keeps that order: the answer first, the reason to doubt it second.
     if (result.providersReady === false) {
       return (
-        `No C# diagnostics at or above '${minSeverity}' in ${where} — but the language server had not registered ` +
-        'its diagnostic providers yet, so this is not a verified clean result. Retry once the project has loaded.'
+        clean +
+        ' The language server had not registered its diagnostic providers yet, so this is not a verified clean ' +
+        'result. Retry once the project has loaded.'
       ) + refsSection
     }
     if (result.restored === false) {
       return (
-        `No C# diagnostics at or above '${minSeverity}' in ${where} — but the project has no restore artifacts ` +
-        '(project.assets.json), so the compiler provider reports nothing. Run `dotnet restore` for the solution ' +
-        '(or let a fresh query reinstall them) before trusting this result.'
+        clean +
+        ' The project has no restore artifacts (project.assets.json), so the compiler provider reports nothing. ' +
+        'Run `dotnet restore` for the solution (or let a fresh query reinstall them) before trusting this result.'
       ) + refsSection
     }
     const membership = result.member === 'absent'
-      ? ` — but the file is not in any project's compile set, so Roslyn never analyzes it. Unity writes each ` +
+      ? ` The file is not in any project's compile set, so Roslyn never analyzes it. Unity writes each ` +
         'file into its generated .csproj explicitly; the project files are regenerated on the next load ' +
         '(open the editor, or call unity_recompile).'
       : ''
-    return `No C# diagnostics at or above '${minSeverity}' in ${where}.${suppressed}${membership}${refsSection}`
+    return `${clean}${membership}${refsSection}`
   }
-  const shown = filtered.slice(0, maxResults)
-  const counts = { error: 0, warning: 0, info: 0, hint: 0 }
-  for (const entry of filtered) counts[severityLabel(entry.severity)] += 1
-  const summary = SEVERITIES.filter((label) => counts[label] > 0)
-    .map((label) => `${counts[label]} ${label}${counts[label] === 1 ? '' : 's'}`)
-    .join(', ')
-  const lines = [`${filtered.length} C# diagnostic(s): ${summary}`]
-  for (const entry of shown) {
+  const errors = matching.filter((entry) => entry.severity === 1).length
+  const warnings = matching.filter((entry) => entry.severity === 2).length
+  const others = matching.length - errors - warnings
+  const shown = Math.min(matching.length, maxResults)
+  let output =
+    `${matching.length} diagnostic${matching.length === 1 ? '' : 's'} in ${scopeLabel}: ` +
+    `${errors} error${errors === 1 ? '' : 's'}, ${warnings} warning${warnings === 1 ? '' : 's'}` +
+    (others > 0 ? `, ${others} info/hint` : '') +
+    (shown < matching.length ? ` (showing first ${shown})` : '') +
+    '\n\n'
+  // Upstream groups by file: the path once, its diagnostics indented below it.
+  // A file change inserts the blank line between groups, never before the first.
+  let currentFile = ''
+  for (const entry of matching.slice(0, shown)) {
+    if (entry.path !== currentFile) {
+      if (currentFile !== '') output += '\n'
+      output += `${entry.path}\n`
+      currentFile = entry.path
+    }
     const code = entry.code ? ` ${entry.code}` : ''
-    lines.push(`  ${entry.path}:${entry.line}:${entry.column}  ${severityLabel(entry.severity)}${code}: ${entry.message}`)
+    output += `  ${entry.line}:${entry.column} ${severityLabel(entry.severity)}${code}: ${entry.message.replace(/\n/g, ' ')}\n`
   }
-  if (filtered.length > shown.length) {
-    lines.push(`  … ${filtered.length - shown.length} more (raise max_results to see them)`)
-  }
-  return lines.join('\n') + refsSection
+  return output + refsSection
 }
