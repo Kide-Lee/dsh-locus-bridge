@@ -312,6 +312,13 @@ test('archive entries are classified into manual/ and script-reference/ Markdown
   for (const name of ['StaticFiles/js/jquery.js', 'uploads/Main/a.jpg', 'Manual/docdata/x.json', 'Manual/', '', 'Manual/OfflineDocumentation.html', 'Manual/TermsOfUse.html', 'Manual/30_search.html']) {
     assert.equal(classifyDocEntry(name), null, `expected ${JSON.stringify(name)} to be ignored`)
   }
+  // Windows-illegal characters in a page name are replaced identically in the
+  // index and on disk, so the page still imports instead of failing the whole
+  // download with ENOENT.
+  assert.equal(
+    classifyDocEntry('ScriptReference/Unity.Collections.NativeSlice_1-operator_NativeArray<T>.html'),
+    'script-reference/Unity.Collections.NativeSlice_1-operator_NativeArray_T_.md',
+  )
   assert.equal(classifyDocEntry(null), null)
 })
 

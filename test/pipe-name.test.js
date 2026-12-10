@@ -120,13 +120,15 @@ test('every tool definition fits the DSH schema subset', () => {
       'unity_status',
       'unity_execute',
       'unity_run_states',
-      'unity_play_mode',
-      'unity_console_log',
+      'unity_set_play_mode',
+      'unity_get_console_log',
       'unity_recompile',
       'unity_test',
+      'unity_test_list',
+      'unity_test_run',
       'unity_asset',
       'unity_asset_graph',
-      'unity_capture',
+      'unity_capture_viewport',
       'unity_scene',
       'unity_hot_reload',
       'unity_asset_search',
@@ -134,6 +136,9 @@ test('every tool definition fits the DSH schema subset', () => {
       'unity_yaml_search',
       'unity_lock',
       'unity_release',
+      'unity_ref_search',
+      'unity_code_usages',
+      'unity_dialog',
       'unity_offline_docs',
       'code_symbol_search',
       'code_goto_definition',
@@ -163,7 +168,7 @@ test('registry parameters are object-rooted schemas with authored requiredness',
     )
   }
   // Spot-check the tools whose requiredness the model depends on.
-  const capture = registry.find((definition) => definition.name === 'unity_capture')
+  const capture = registry.find((definition) => definition.name === 'unity_capture_viewport')
   assert.deepEqual([...capture.parameters.required].sort(), ['request_editor_status', 'target'])
   const execute = registry.find((definition) => definition.name === 'unity_execute')
   assert.deepEqual([...execute.parameters.required].sort(), ['code', 'readonly', 'request_editor_status'])

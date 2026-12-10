@@ -258,6 +258,9 @@ export function normalizeHealth(raw) {
     processPath: typeof raw.processPath === 'string' ? raw.processPath : null,
     managedState: typeof raw.managedState === 'string' ? raw.managedState : null,
     editorStatus: typeof raw.editorStatus === 'string' ? raw.editorStatus : null,
+    // The broker reports the current managed-domain generation; `editor-state.js`
+    // uses it as the fallback when `get_reload_state` cannot be read.
+    domainGeneration: numberOrNull(raw.domainGeneration),
     mainThreadId: numberOrNull(raw.mainThreadId),
     heartbeatAgeMs,
     cpuPercent,
@@ -341,6 +344,10 @@ export function composeHealth(health, stack) {
       pid: health.pid,
       processPath: health.processPath,
       managedState: health.managedState,
+      // The last status the broker recorded and the domain generation it holds
+      // are the fusion inputs `editor-state.js` needs when the pipe is silent.
+      editorStatus: health.editorStatus,
+      domainGeneration: health.domainGeneration,
       mainThreadId: health.mainThreadId,
       heartbeatAgeMs: health.heartbeatAgeMs,
       cpuPercent: health.cpuPercent,

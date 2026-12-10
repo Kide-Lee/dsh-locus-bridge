@@ -43,6 +43,15 @@ const DIAGNOSTIC_SETTLE_MS = 4_000
 const DIAGNOSTIC_POLL_MS = 500
 /** Upper bound on the post-load wait for a non-empty symbol index. */
 const SYMBOL_READY_TIMEOUT_MS = 15_000
+/**
+ * A workspace-wide diagnostic pass is O(files × analyzers), and a large project
+ * with Unity analyzers enabled can legitimately need several minutes: on a
+ * ~8k-file project a warning-level pass was still analyzing at 180 s. The
+ * upstream server has no timeout here at all, so this stays a generous ceiling
+ * rather than a tight one; the error message points at `scope: "file"` when it
+ * is hit.
+ */
+const WORKSPACE_DIAGNOSTIC_TIMEOUT_MS = 600_000
 
 /** Severity labels, ordered by importance (LSP numbers 1..4). */
 export const SEVERITIES = ['error', 'warning', 'info', 'hint']
@@ -404,8 +413,8 @@ export function formatReferences(symbol, result, { includeDeclaration }) {
   const note = anchorNote(symbol, result.anchor)
   if (result.locations.length === 0) {
     return `${note}No references to '${symbol}' in the workspace. This is semantic (Roslyn) references only: ` +
-      'serialized uses in scenes, prefabs and assets are not visible here — use unity_yaml_search or ' +
-      'code_diagnostics for those. They read serialized YAML and the asset index, not the compiled code.'
+      'serialized uses in scenes, prefabs and assets are not visible here — use unity_code_usages for those ' +
+      '(attach points and serialized members), or unity_yaml_search / code_diagnostics for the raw YAML side.'
   }
   const heading =
     `${result.locations.length} reference(s) to '${symbol}'` +
@@ -611,7 +620,7 @@ export async function workspaceDiagnostics(root, { ...options }) {
             identifiers.map(async (identifier) => {
               const params = { previousResultIds: [] }
               if (identifier) params.identifier = identifier
-              const result = await connection.request('workspace/diagnostic', params, { timeoutMs: 180_000 })
+              const result = await connection.request('workspace/diagnostic', params, { timeoutMs: WORKSPACE_DIAGNOSTIC_TIMEOUT_MS })
               return (result?.items ?? []).map((item) => [item, identifier])
             }),
           )
@@ -627,7 +636,7 @@ export async function workspaceDiagnostics(root, { ...options }) {
           })
           return { scope: 'workspace', file: null, diagnostics: dedupeSort(diagnostics), restored: workspaceIsRestored(root), managedTypes }
         },
-        { timeoutMs: 180_000 },
+        { timeoutMs: WORKSPACE_DIAGNOSTIC_TIMEOUT_MS },
       )
     },
     options,

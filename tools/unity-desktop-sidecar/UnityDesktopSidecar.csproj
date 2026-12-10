@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    UnityDesktopSidecar — a Windows-native helper that lists and clicks the modal
+    dialogs the Unity editor puts on screen while its managed main thread is
+    blocked. The desktop side and the Node client live in different processes on
+    purpose: a blocked Unity main thread cannot answer the broker, so the dialog
+    has to be observed from outside the editor.
+
+    The scanning rules are a minimal port of upstream Locus
+    (Locus/src-tauri/src/unity_bridge/dialog.rs, GPL-3.0-or-later), which drives
+    the same Win32 functions from Rust; this sidecar keeps the Win32-only subset
+    and drops UI Automation entirely so nothing depends on COM or on the blocked
+    process's accessibility tree.
+
+    TargetFramework is deliberately plain `net8.0`, not `net8.0-windows`: the
+    project only uses DllImport, so `dotnet build` works on any host and the
+    runtime gate (OperatingSystem.IsWindows) is what reports
+    `unsupported_platform`. RollForward=LatestMajor lets a machine that ships
+    only a newer runtime (9.x/10.x) still run the net8.0 assembly instead of
+    failing with "framework not found".
+
+    No PackageReference: the project builds fully offline, which is what makes the
+    first-call `dotnet build` in src/unity-desktop-sidecar.js safe to attempt on a
+    machine that has never restored a NuGet package.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>UnityDesktopSidecar</AssemblyName>
+    <RootNamespace>Locus.DesktopSidecar</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <Deterministic>true</Deterministic>
+    <RollForward>LatestMajor</RollForward>
+    <!-- Spawned by Node on demand; a publish step is not part of the contract. -->
+    <PublishSingleFile>false</PublishSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="bin/**" />
+    <Compile Remove="obj/**" />
+  </ItemGroup>
+
+</Project>

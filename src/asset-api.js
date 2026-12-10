@@ -11,9 +11,49 @@
 // `revision_conflict` and nothing is written. Batch apply is all-or-nothing in
 // Unity (undo + file restore), so this tool records one undo checkpoint.
 
+import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+
 import { openEditSession, withClient } from './client-pool.js'
 
 export const ATOMIC_OPS = new Set(['set', 'array_insert', 'array_remove', 'array_move', 'array_resize'])
+
+/**
+ * Pre-apply file snapshots.
+ *
+ * A project with `Asset Serialization = Force Binary` makes every apply a
+ * one-way write as far as the live API is concerned: Unity rewrites the file as
+ * binary, and the payload's undo (which re-parses text YAML) then refuses it.
+ * Copying the bytes before the write keeps a recoverable path regardless of the
+ * project's serialization mode. They live under `Library/` because they are
+ * throwaway.
+ */
+export const ASSET_UNDO_DIR = join('Library', 'Locus', 'AssetUndo')
+
+/** Copy each entry's file before the batch touches it; empty when unavailable. */
+export function backupAssetFiles(projectRoot, entries) {
+  if (!projectRoot || !Array.isArray(entries) || entries.length === 0) return []
+  const dir = join(projectRoot, ASSET_UNDO_DIR, randomUUID())
+  const backups = []
+  try {
+    mkdirSync(dir, { recursive: true })
+    for (const [index, entry] of entries.entries()) {
+      const relative = String(entry.path ?? '').replaceAll('\\', '/')
+      if (!/^(Assets|Packages)\//.test(relative)) continue
+      const absolute = isAbsolute(relative) ? relative : join(projectRoot, relative)
+      if (!existsSync(absolute)) continue
+      const backupPath = join(dir, `${index}.bak`)
+      copyFileSync(absolute, backupPath)
+      backups.push({ path: relative, backupPath })
+    }
+  } catch {
+    // A backup that could not be taken must not block the edit; the caller just
+    // gets a token without backups and keeps the payload's own undo.
+    return []
+  }
+  return backups
+}
 
 /**
  * Validate the tool's `edits` argument and flatten it into apply_batch entries.
@@ -160,6 +200,8 @@ export async function readAsset(target, path) {
 export async function applyAssetEdits(target, { snapshot, edits, owner, touchBarrier, undoBarrier }) {
   const request = buildApplyRequest({ snapshot, edits })
   return touchBarrier(async () => {
+    // Before the session and the write, so the bytes are the pre-apply ones.
+    const backups = backupAssetFiles(target.projectRoot, request.entries)
     const session = await openEditSession(target, owner)
     try {
       const envelope = await withClient(
@@ -179,7 +221,7 @@ export async function applyAssetEdits(target, { snapshot, edits, owner, touchBar
         persisted: result.persisted !== false,
         transaction_id: result.transaction_id ?? null,
         timings: result.timings ?? null,
-        undo: { kind: 'asset', previous, snapshot_revision: snapshot.revision },
+        undo: { kind: 'asset', previous, snapshot_revision: snapshot.revision, backups },
       }
     } finally {
       await session.release()

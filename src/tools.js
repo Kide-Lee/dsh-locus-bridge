@@ -18,7 +18,7 @@
 //   unity_scene         scene object search / read / atomic set
 
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { copyFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveProjectRoot, normalizeCode, blockedMs } from './args.js'
 import {
@@ -29,7 +29,7 @@ import {
   shutdownPool,
   withClient,
 } from './client-pool.js'
-import { buildApplyRequest, readAsset, reloadAssets } from './asset-api.js'
+import { backupAssetFiles, buildApplyRequest, readAsset, reloadAssets } from './asset-api.js'
 import { findCodeUsages, findReferences } from './asset-graph.js'
 import { buildCaptureRequest, captureContent, captureViewport, commitImage, assertImageCapableRoute, formatCapture, readablePath } from './capture.js'
 import { consoleLogMessage, formatConsoleLog, formatEditorLog, readEditorLogEntries } from './console.js'
@@ -37,6 +37,10 @@ import { formatAssetSearch, searchAssets } from './asset-db.js'
 import { readYamlText, searchYamlFiles } from './yaml-lite.js'
 import { LockTimeout, acquireLock, lockStatus, releaseLock } from './editor-lock.js'
 import { editorHealth, enableBackgroundHook } from './health.js'
+import { searchAssetsByQuery } from './asset-search-query.js'
+import { refSearch } from './unity-ref-search.js'
+import { codeUsages } from './unity-code-usages.js'
+import { DESKTOP_SIDECAR_CODES, SidecarUnavailable, clickDialog, listDialogs, reloadPhase } from './unity-desktop-sidecar.js'
 import { formatHotReload, hotReload } from './hotreload.js'
 import {
   DOCS_ROOT_NAME,
@@ -60,6 +64,7 @@ import {
   readEditorStatus,
 } from './execute.js'
 import { formatStatus } from './format.js'
+import { composeEditorState } from './editor-state.js'
 import { readSettings } from './settings.js'
 import { jobLabel, parseAsyncMode, startBackground } from './background.js'
 import {
@@ -265,6 +270,13 @@ function textFailure(message) {
 
 // ─── unity_status ───────────────────────────────────────────────────────────
 
+/**
+ * Last fused editor state per pipe, so a `status` read while the editor is
+ * between domains still reports the mode it last knew (upstream keeps the same
+ * last-known fallback). Keyed by pipe: one project can have two editors.
+ */
+const editorStateHistory = new Map()
+
 const unityStatus = {
   name: 'unity_status',
   description:
@@ -296,6 +308,20 @@ const unityStatus = {
         version: { type: 'string' },
         responsive: { type: 'boolean', description: 'False when the broker has no state probe or the editor is stuck.' },
         diagnosis: { type: 'string' },
+        // Fused semantic state (upstream `SemanticState`): the phase the editor
+        // is in and whether Unity API calls are safe right now. Empty string /
+        // false mean "not determined", keeping every field a single scalar.
+        editorPhase: { type: 'string' },
+        reloadPhase: { type: 'string' },
+        editorMode: { type: 'string' },
+        mainThreadState: { type: 'string' },
+        domainPhase: { type: 'string' },
+        domainGeneration: { type: 'string' },
+        canCallUnityApi: { type: 'boolean' },
+        canModifyAssetsSafely: { type: 'boolean' },
+        recommendedAction: { type: 'string' },
+        stateSource: { type: 'string' },
+        stateConfidence: { type: 'string' },
       },
     },
     render: (_args, value) => [{ type: 'text', text: value.text }],
@@ -316,6 +342,23 @@ const unityStatus = {
       let reloadState = null
       if (state.connected) reloadState = await readReloadState(target).catch(() => null)
       const health = state.connected ? await readHealth(target) : null
+      // Fuse the three already-read evidence sources into the upstream-shaped
+      // semantic state. The out-of-process reload sub-phase (state probe T1)
+      // only exists on Windows and only while a compile/import is running; it
+      // refines `domain.reloadSubPhase` and is skipped everywhere else.
+      const editorState = state.connected
+        ? await composeEditorState(target, {
+            health,
+            reloadState,
+            status: state,
+            previous: editorStateHistory.get(target.pipe) ?? null,
+            reloadProbe:
+              process.platform === 'win32' && Number.isInteger(health?.pid)
+                ? () => reloadPhase({ pid: health.pid, mainThreadId: health.mainThreadId ?? null })
+                : null,
+          }).catch(() => null)
+        : null
+      if (editorState) editorStateHistory.set(target.pipe, editorState)
       const text = formatStatus({
         ...state,
         pipe: target.pipe,
@@ -325,12 +368,13 @@ const unityStatus = {
         flavor: edition.flavor,
         version: edition.version,
         health,
+        editorState,
       })
       // The payload declaration is a plugin-level fact, so a connected editor
       // gets the mismatch note too — not only the failure-path diagnosis.
       const contractNote = formatPayloadContract(projectPayloadContract(projectRoot))
       const withContract = contractNote ? `${text}\n\n${contractNote}` : text
-      return statusResult(target, state.connected, state.status, state.scenes, capabilities, state.error, withContract, edition, health)
+      return statusResult(target, state.connected, state.status, state.scenes, capabilities, state.error, withContract, edition, health, editorState)
     } catch (error) {
       // A failed connection is exactly when the project's own state matters:
       // report it unprompted instead of making the caller ask again.
@@ -392,7 +436,7 @@ async function applyBackgroundHookPreference(target, health) {
   return health
 }
 
-function statusResult(target, connected, status, scenes, capabilities, error, text, edition = null, health = null) {
+function statusResult(target, connected, status, scenes, capabilities, error, text, edition = null, health = null, editorState = null) {
   return {
     text:
       text ??
@@ -406,6 +450,7 @@ function statusResult(target, connected, status, scenes, capabilities, error, te
         flavor: edition?.flavor ?? '',
         version: edition?.version ?? '',
         health,
+        editorState,
       }),
     connected,
     status,
@@ -415,6 +460,21 @@ function statusResult(target, connected, status, scenes, capabilities, error, te
     version: edition?.version ?? '',
     responsive: health?.responsive ?? false,
     ...(health?.diagnosis ? { diagnosis: health.diagnosis } : {}),
+    ...(editorState
+      ? {
+          editorPhase: editorState.phase ?? '',
+          reloadPhase: editorState.reloadPhase ?? '',
+          editorMode: editorState.editorMode?.value ?? '',
+          mainThreadState: editorState.mainThread?.state ?? '',
+          domainPhase: editorState.domain?.phase ?? '',
+          domainGeneration: String(editorState.domain?.generation ?? ''),
+          canCallUnityApi: editorState.safety?.canCallUnityApi === true,
+          canModifyAssetsSafely: editorState.safety?.canModifyAssetsSafely === true,
+          recommendedAction: editorState.safety?.recommendedAction ?? '',
+          stateSource: editorState.source ?? '',
+          stateConfidence: editorState.confidence ?? '',
+        }
+      : {}),
   }
 }
 
@@ -659,16 +719,17 @@ const unityRunStates = {
     "Each state has variables created once per run and shared by that state's start/update/end. start runs " +
     'on entry, update once per awake frame, and end before leaving. Returning from update already yields a ' +
     'frame. Keep main-thread snippets short; avoid blocking waits and polling loops.\n\n' +
-    'Context:\n' +
-    '- ctx.Print(value) records findings. ctx.Done(message) or Done() succeeds; ctx.Fail(message) fails.\n' +
+    'Context (every member is reached through `ctx`):\n' +
+    '- ctx.Print(value) records findings. ctx.Done(message) succeeds; ctx.Fail(message) fails.\n' +
     '- ctx.Goto(name) changes state. ctx.Sleep(frames) ends the tick and skips that many future update ' +
     'ticks; use it for intentional throttling.\n' +
     '- ctx.Global<T>(key, initialValue) returns a shared handle with Value; initialization happens only ' +
-    'for a missing key. The key-only overload uses default(T). SetGlobal/GetGlobal<T>/HasGlobal/' +
-    'RemoveGlobal manage shared values; Set/Get<T>/Has/Remove are aliases.\n' +
-    '- ctx.PromptUser(token, message) and ClearPrompt(token) show/clear non-blocking hints; verify user ' +
+    'for a missing key. The key-only overload uses default(T). ctx.SetGlobal/ctx.GetGlobal<T>/ctx.HasGlobal/' +
+    'ctx.RemoveGlobal manage shared values; ctx.Set/ctx.Get<T>/ctx.Has/ctx.Remove are aliases.\n' +
+    '- ctx.PromptUser(token, message) and ctx.ClearPrompt(token) show/clear non-blocking hints; verify user ' +
     'actions through Unity state.\n' +
-    '- StateName, TotalFrames, ElapsedFramesInState, TotalSeconds, and ElapsedSecondsInState expose timing.\n' +
+    '- ctx.StateName, ctx.TotalFrames, ctx.ElapsedFramesInState, ctx.TotalSeconds, and ctx.ElapsedSecondsInState ' +
+    'expose timing. These are properties of `ctx`, not bare identifiers.\n' +
     '- ctx.Profiler provides metric discovery, bounded CPU/GPU/memory/subsystem sampling, baseline comparison, ' +
     'frame hierarchy reads and memory snapshots; see the profiler skill for capture details.\n\n' +
     'Print output up to 100000 estimated tokens is returned inline. Larger output up to 1000000 estimated tokens ' +
@@ -803,7 +864,7 @@ const unityRunStates = {
 // ─── unity_play_mode ────────────────────────────────────────────────────────
 
 const unityPlayMode = {
-  name: 'unity_play_mode',
+  name: 'unity_set_play_mode',
   description:
     'Set the connected Unity Editor to Play Mode or Edit Mode and wait until that mode is reached. ' +
     '`play` starts Play Mode from Edit Mode and resumes the Editor when Play Mode is paused; `edit` stops Play Mode ' +
@@ -846,7 +907,7 @@ const unityPlayMode = {
 // ─── unity_console_log ──────────────────────────────────────────────────────
 
 const unityConsoleLog = {
-  name: 'unity_console_log',
+  name: 'unity_get_console_log',
   description:
     'Read recent Unity Console entries without asking the user to copy logs. Entries are chronological, duplicates ' +
     'are merged with a count, and the message is truncated to the newest entries. `level` and `levels` combine with OR ' +
@@ -982,9 +1043,16 @@ const unityRecompile = {
         'change needs it; `scripts` requests a script-only reload through `request_script_reload` without waiting for ' +
         'a compile verdict.',
     },
+    timeout_seconds: {
+      type: 'integer',
+      description:
+        'Hard ceiling in seconds for the whole operation (default 300, clamped to 30..3600), matching upstream ' +
+        '`RECOMPILE_TOTAL_TIMEOUT`. A busy editor (compiling, importing, running initializers) is waited out, but ' +
+        'continuous main-thread unresponsiveness fails the call after 3 minutes regardless of this ceiling.',
+    },
     timeout: {
       type: 'integer',
-      description: 'Maximum seconds to wait for convergence after the compile starts (default 300).',
+      description: 'Deprecated alias for `timeout_seconds`; prefer the explicit unit.',
     },
   },
   output: {
@@ -1003,7 +1071,11 @@ const unityRecompile = {
   async execute(args, exec) {
     const target = targetFor(args, exec)
     const sync = args.sync && typeof args.sync === 'object' ? args.sync : {}
-    const timeout = Number.isInteger(args.timeout) ? Math.min(Math.max(args.timeout, 30), 3600) : 300
+    // Total ceiling only; the 180s main-thread-unresponsive budget lives in
+    // recompile.js (upstream `RECOMPILE_UNRESPONSIVE_BUDGET`). `timeout` is the
+    // pre-alignment alias and keeps its seconds-based meaning.
+    const requestedTimeout = args.timeout_seconds ?? args.timeout
+    const hardTimeout = Number.isInteger(requestedTimeout) ? Math.min(Math.max(requestedTimeout, 30), 3600) : 300
     // Mirrors upstream `unity_recompile` (`tool/builtins/unity.rs`): the claimed
     // status is required, must be one of the four canonical values, and must
     // agree with the live editor before anything is compiled.
@@ -1048,7 +1120,7 @@ const unityRecompile = {
         reason: args.reason ?? '',
         signal: exec.signal,
         onPhase: (phase) => publish(phase, exec),
-        convergeTimeoutMs: timeout * 1000,
+        convergeTimeoutMs: hardTimeout * 1000,
       })
       // `mode: 'scripts'` is fire-and-forget: there is no compile register to
       // poll, so reporting "converged" would claim a result nobody measured.
@@ -1078,12 +1150,24 @@ const unityRecompile = {
       }
       const lines = []
       if (result.status === 'error') {
-        lines.push('Unity recompile failed. Compiler diagnostics:')
+        lines.push(
+          /没有开始编译|did not start compiling|not started/i.test(String(result.message ?? ''))
+            ? 'Unity recompile did not start:'
+            : 'Unity recompile failed. Compiler diagnostics:',
+        )
         lines.push(result.message)
       } else if (result.status === 'ok') {
-        lines.push('Unity recompile converged: assemblies compiled and the domain reloaded.')
+        lines.push(
+          result.followUpCompile
+            ? 'Unity recompile converged: the requested compile was a no-op, but a follow-up compile rebuilt and loaded the assemblies.'
+            : 'Unity recompile converged: assemblies compiled and the domain reloaded.',
+        )
       } else if (result.status === 'not_needed') {
-        lines.push('Unity recompile: no assemblies needed rebuilding; no domain reload was required.')
+        lines.push(
+          result.alreadyConverged
+            ? 'Unity recompile: the reload already in progress converged the project; another compile was unnecessary.'
+            : 'Unity recompile: no assemblies needed rebuilding; no domain reload was required.',
+        )
       } else {
         lines.push(
           `Unity recompile: superseded by another compilation (${result.message}); ` +
@@ -1092,7 +1176,18 @@ const unityRecompile = {
       }
       const detail = formatClassification(result.classification, result.classificationError)
       if (detail) lines.push(`Hot reload check:\n${detail}`)
-      if (result.adopted) lines.push(`Adopted an in-flight compile (operation ${result.operationId}).`)
+      if (result.adopted) {
+        const adopted = result.adoptedOperations.join(', ')
+        // Upstream 0.9.2: an adopted compile is watched, then a compile of our
+        // own runs so the loaded assemblies reflect the current sources. When
+        // the final result still belongs to the adopted operation (that client
+        // kept re-owning the register), say so instead of claiming a re-request.
+        lines.push(
+          result.adoptedOperations.includes(result.operationId)
+            ? `Adopted an in-flight compile (operation ${adopted}); its result is reported below.`
+            : `Adopted an in-flight compile (operation ${adopted}) and requested this compile afterwards.`,
+        )
+      }
       lines.push(`Operation: ${result.operationId} (${(result.elapsedMs / 1000).toFixed(1)}s)`)
       return {
         text: lines.join('\n'),
@@ -1181,7 +1276,12 @@ const unityAsset = {
             properties: {
               op: { type: 'string', enum: ['set', 'array_insert', 'array_remove', 'array_move', 'array_resize'] },
               object_id: { type: 'string' },
-              property_path: { type: 'string' },
+              property_path: {
+                type: 'string',
+                description:
+                  'RFC6901 pointer that includes the root type, for example /MonoBehaviour/m_Name. Bare m_Name or ' +
+                  '/m_Name is rejected by the payload.',
+              },
               value: {
                 // Deprecated compatibility key: `dump-tools` treats this schema as
                 // implicit-JSON and skips the type it stands for.
@@ -1295,6 +1395,10 @@ async function applyAssetEdit(target, args, owner) {
     }
     undoFiles.push({ path: entry.path, operations: recordOperations(current, entry.operations) })
   }
+  // A Force Binary project rewrites the asset on apply, after which the live
+  // API can no longer read it as text YAML. The bytes before the write are the
+  // only recoverable form, so record them with the undo token.
+  const backups = backupAssetFiles(target.projectRoot, request.entries)
   const session = await openEditSession(target, owner)
   try {
     const envelope = await withClient(
@@ -1313,7 +1417,7 @@ async function applyAssetEdit(target, args, owner) {
         expected_revision: entry.expected_revision,
         operations: entry.operations.length,
       })),
-      undo: { kind: 'asset', transaction_id: result.transaction_id ?? null, files: undoFiles },
+      undo: { kind: 'asset', transaction_id: result.transaction_id ?? null, files: undoFiles, backups },
     }
   } finally {
     await session.release()
@@ -1347,33 +1451,73 @@ export function recordOperations(snapshot, operations) {
  */
 async function undoAssetEdit(target, undo, owner) {
   const files = Array.isArray(undo.files) ? undo.files : []
-  const entries = []
-  for (const file of files) {
-    const current = await readAsset(target, file.path)
-    const inverted = invertOperations(file.operations)
-    if (inverted.length === 0) continue
-    entries.push({ path: file.path, expected_revision: current.revision, operations: inverted })
-  }
-  if (entries.length === 0) throw new Error('Nothing to undo: no scalar or array operations were recorded.')
-  const session = await openEditSession(target, owner)
   try {
-    const envelope = await withClient(
-      target,
-      (client) =>
-        client.call('asset_api', JSON.stringify({ action: 'apply_batch', persist: 'disk', entries }), {
-          timeoutMs: 180_000,
-        }),
-      { exclusive: true },
-    )
-    const result = JSON.parse(envelope.message || '{}')
-    const total = entries.reduce((sum, entry) => sum + entry.operations.length, 0)
-    const lines = [`Undid ${total} operation(s) across ${entries.length} file(s).`]
-    for (const entry of entries) lines.push(`- ${entry.path} (revision ${entry.expected_revision})`)
-    if (result.transaction_id) lines.push(`Transaction: ${result.transaction_id}`)
-    return lines.join('\n')
-  } finally {
-    await session.release()
+    const entries = []
+    for (const file of files) {
+      const current = await readAsset(target, file.path)
+      const inverted = invertOperations(file.operations)
+      if (inverted.length === 0) continue
+      entries.push({ path: file.path, expected_revision: current.revision, operations: inverted })
+    }
+    if (entries.length === 0) throw new Error('Nothing to undo: no scalar or array operations were recorded.')
+    const session = await openEditSession(target, owner)
+    try {
+      const envelope = await withClient(
+        target,
+        (client) =>
+          client.call('asset_api', JSON.stringify({ action: 'apply_batch', persist: 'disk', entries }), {
+            timeoutMs: 180_000,
+          }),
+        { exclusive: true },
+      )
+      const result = JSON.parse(envelope.message || '{}')
+      const total = entries.reduce((sum, entry) => sum + entry.operations.length, 0)
+      const lines = [`Undid ${total} operation(s) across ${entries.length} file(s).`]
+      for (const entry of entries) lines.push(`- ${entry.path} (revision ${entry.expected_revision})`)
+      if (result.transaction_id) lines.push(`Transaction: ${result.transaction_id}`)
+      return lines.join('\n')
+    } finally {
+      await session.release()
+    }
+  } catch (error) {
+    // A Force Binary project rewrites the asset on apply, so the live API can no
+    // longer read (or invert) it as text YAML. The pre-apply byte snapshot is
+    // the only recoverable path there; restore it instead of refusing.
+    const message = String(error?.message ?? error)
+    const backups = Array.isArray(undo.backups) ? undo.backups : []
+    if (!/not Unity text YAML|serialization format|unsupported_capability/i.test(message) || backups.length === 0) {
+      throw error
+    }
+    return restoreAssetBackups(target, backups, message)
   }
+}
+
+/**
+ * Put the pre-apply bytes back and let the Editor re-import them.
+ *
+ * This is a whole-file restore, not a field-level inverse: when the asset is no
+ * longer text YAML there is no field-level form to invert. The message says so,
+ * because "undo" that silently restores a whole file would be a lie.
+ */
+async function restoreAssetBackups(target, backups, reason) {
+  const projectRoot = target.projectRoot
+  if (!projectRoot) throw new Error('whole-file undo needs a Unity project root')
+  const restored = []
+  for (const backup of backups) {
+    const relative = String(backup?.path ?? '').replaceAll('\\', '/')
+    if (!/^(Assets|Packages)\//.test(relative)) continue
+    const backupPath = String(backup?.backupPath ?? '')
+    if (!backupPath || !existsSync(backupPath)) continue
+    copyFileSync(backupPath, join(projectRoot, relative))
+    restored.push(relative)
+  }
+  if (restored.length === 0) throw new Error(`asset undo failed (${reason}) and no pre-apply backup was available`)
+  await reloadAssets(target, restored, null)
+  return (
+    `Unity no longer serializes this asset as text YAML (${reason}), so field-level undo is unavailable. ` +
+    `Restored ${restored.length} file(s) from the pre-apply snapshot and re-imported them:\n` +
+    restored.map((path) => `- ${path}`).join('\n')
+  )
 }
 
 /** Invert asset-api operations using the values the read recorded before the write. */
@@ -1624,6 +1768,56 @@ const unityTest = {
   },
 }
 
+/**
+ * Upstream registers test discovery and execution as two tools
+ * (`unity_test_list` / `unity_test_run`). This bridge keeps `unity_test` as the
+ * shared implementation (filter plumbing and background mode) and exposes the
+ * upstream names as thin wrappers, so a caller written against Locus works
+ * unchanged. Keep the two in sync if the filter set changes.
+ */
+const unityTestList = {
+  name: 'unity_test_list',
+  description:
+    "Discover tests through the connected project's official Unity Test Framework. After changing or hot-reloading " +
+    'test code, complete unity_recompile before discovery. All parameters are optional; omit unused filter arrays. ' +
+    'Values within a field are ORed; fields are combined. Exact names include parameter values. `list` only observes. ' +
+    `Requires com.unity.test-framework 1.4.0 or newer. ${CONNECTION_DESCRIPTION}`,
+  parameters: {
+    project_path: PROJECT_PATH,
+    ...TEST_FILTER_PARAMETERS,
+  },
+  output: unityTest.output,
+  execute(args, exec) {
+    return unityTest.execute({ ...args, action: 'list' }, exec)
+  },
+}
+
+const unityTestRun = {
+  name: 'unity_test_run',
+  description:
+    'Run official Unity Test Framework tests and wait for structured results. Preserves NUnit lifecycle, UnityTest ' +
+    'coroutines, parameterized cases, skips, and domain reload recovery. After changing or hot-reloading test code, ' +
+    'complete unity_recompile before running. All parameters are optional; omit unused filter arrays. Runs start from ' +
+    'Edit Mode and Unity drives any Play Mode transition itself. A timeout or cancellation stops the run through ' +
+    `Unity, so a lost caller never leaves a run holding the editor. Requires com.unity.test-framework 1.4.0 or newer. ${CONNECTION_DESCRIPTION}`,
+  parameters: {
+    project_path: PROJECT_PATH,
+    ...TEST_FILTER_PARAMETERS,
+    timeout_ms: {
+      type: 'integer',
+      description: 'Budget in milliseconds for the whole run, clamped to 1000..3600000 (default 600000).',
+      default: 600000,
+    },
+    result_detail: { ...unityTest.parameters.result_detail },
+  },
+  output: unityTest.output,
+  execute(args, exec) {
+    // `timeout` is the pre-alignment name and stays accepted so existing
+    // callers keep working; `timeout_ms` is the upstream name.
+    return unityTest.execute({ ...args, action: 'run', timeout: args.timeout_ms ?? args.timeout }, exec)
+  },
+}
+
 // ─── unity_asset_graph ──────────────────────────────────────────────────────
 
 const GRAPH_ACTIONS = ['references', 'dependencies', 'usages']
@@ -1721,7 +1915,7 @@ const unityAssetGraph = {
 // ─── unity_capture ──────────────────────────────────────────────────────────
 
 const unityCapture = {
-  name: 'unity_capture',
+  name: 'unity_capture_viewport',
   description:
     'Capture a PNG of the connected Unity Editor and see it. Use it to inspect the real visual state of the Game view, ' +
     'the Scene view, or a specific Editor window.\n\n' +
@@ -1874,7 +2068,9 @@ const unityScene = {
     component_index: { type: 'integer', description: 'Alternatively the component index on the GameObject for `set`.' },
     property_path: {
       type: 'string',
-      description: 'Serialized property name for `set`, for example m_LocalPosition or m_Text.',
+      description:
+        'Property path for `set`. Use the Inspector display name where the component exposes one ("near clip ' +
+        'plane"), not the serialized field name ("m_NearClipPlane").',
     },
     request_editor_status: {
       type: 'string',
@@ -1898,7 +2094,10 @@ const unityScene = {
         to_index: { type: 'integer' },
         size: { type: 'integer' },
       },
-      description: 'Edit operation for `set` (default: op "set" with `value`).',
+      description:
+        'Edit operation for `set`. There is no top-level `value`: pass operation:{op:"set", value:...} ' +
+        '(op defaults to "set"). The path uses the Inspector display name where the component exposes one ' +
+        '("near clip plane"), not the serialized field name ("m_NearClipPlane").',
     },
     edits: {
       type: 'array',
@@ -2193,6 +2392,7 @@ const unityHotReload = {
       description:
         'Project-relative script paths to classify, for example ["Assets/Scripts/Player.cs"]. At least one path is ' +
         'required: this bridge has no "edited since the last recompile" list of its own.',
+      required: true,
     },
     dry_run: {
       type: 'boolean',
@@ -2251,20 +2451,67 @@ const unityHotReload = {
 
 // ─── unity_asset_search ─────────────────────────────────────────────────────
 
+const LEGACY_ASSET_TYPES = { mat: 'material', scripts: 'script', scenes: 'scene', prefabs: 'prefab' }
+
+/** Translate the legacy filters into one upstream `q` string; `q` always wins. */
+function legacyAssetQuery(args) {
+  const parts = []
+  const type = typeof args.type === 'string' ? args.type.trim().toLowerCase() : ''
+  if (type !== '') parts.push(`t:${LEGACY_ASSET_TYPES[type] ?? type}`)
+  const name = typeof args.name === 'string' ? args.name.trim() : ''
+  if (name !== '') parts.push(`n:${quoteAssetQueryValue(name)}`)
+  const under = typeof args.under === 'string' ? args.under.trim() : ''
+  if (under !== '') parts.push(`under:${quoteAssetQueryValue(under)}`)
+  const guid =
+    typeof args.guid === 'string' ? args.guid.trim().replace(/^\{|\}$/g, '').replaceAll('-', '') : ''
+  if (guid !== '') parts.push(`guid:${guid}`)
+  return parts.join(' ')
+}
+
+function quoteAssetQueryValue(value) {
+  return /[\s|"]/.test(value) ? `"${value.replace(/["\\]/g, (character) => `\\${character}`)}"` : value
+}
+
 const unityAssetSearch = {
   name: 'unity_asset_search',
   description:
     'Search the project-wide asset index built from .meta files (GUIDs, asset types, paths) without going through the ' +
     'Editor, so it answers with the Editor closed.\n\n' +
-    'Filters combine: type (scene/prefab/material/animation/controller/script/texture/audio/shader/model/genericAsset…), ' +
-    'name (substring of the file name), under (a project-relative folder), guid (exactly 32 hex). Also reports broken ' +
-    'assets: files with no .meta and duplicate GUIDs.\n\n' +
-    'The index is the SQLite database Library/Locus/asset-index.db and refreshes incrementally; pass rescan to rebuild it.',
+    'Two parameter styles are accepted. The upstream `q` style: space-separated predicates are ANDed; `|` inside an ' +
+    'unquoted value is OR; quote values with spaces and escape quotes/pipes with backslashes. Predicates: ' +
+    '`t:<type>`, `n=<exact>`, `n^<prefix>`, `n$<suffix>`, `n:<substring>`, `under:<pathPrefix>`, `guid:<32-hex>`. ' +
+    'Types: scene, prefab, material, animation, animatorController, genericAsset, script, texture, audio, shader, ' +
+    'model, otherYaml, metaOnly. `range` pages the result (`21-40`, at most 200 rows per page; `0` counts only) and ' +
+    '`fields` projects the tab-separated columns (tp,n,p,guid; default p). Output starts with ' +
+    '`total:<N> showing:<a>-<b>`, matching upstream.\n\n' +
+    'The legacy `type`/`name`/`under`/`guid`/`limit` filters still work and are translated into the same query. ' +
+    'The index is the SQLite database Library/Locus/asset-index.db and refreshes incrementally; pass rescan to ' +
+    'rebuild it.',
   parameters: {
     project_path: PROJECT_PATH,
+    q: {
+      type: 'string',
+      description:
+        'Upstream query DSL. Space-separated predicates are ANDed; `|` inside an unquoted value is OR; quote values ' +
+        'with spaces and escape quotes/pipes with backslashes. Example: \'t:prefab under:Assets/UI n:"Point Light"\'. ' +
+        'Takes precedence over the legacy filters below.',
+    },
+    range: {
+      type: 'string',
+      default: '1-20',
+      description: "Row range as '<start>-<end>' (1-indexed, max 200 rows), e.g. '21-40'; '0' counts only.",
+    },
+    fields: {
+      type: 'array',
+      items: { type: 'string', enum: ['tp', 'n', 'p', 'guid'] },
+      default: ['p'],
+      description: 'Fields per result line (tab-separated): tp=type, n=name, p=path, guid. Default: p.',
+    },
     type: {
       type: 'string',
-      description: 'Asset type filter, for example scene, prefab, material, script, texture.',
+      description:
+        'Asset type filter, for example scene, prefab, material, script, texture, animatorController (the value is ' +
+        'the index vocabulary, not the asset file extension).',
     },
     name: {
       type: 'string',
@@ -2296,7 +2543,10 @@ const unityAssetSearch = {
       properties: {
         text: { type: 'string' },
         total: { type: 'integer' },
+        start: { type: 'integer' },
+        end: { type: 'integer' },
         partial: { type: 'boolean' },
+        rows: { type: 'array', items: { type: 'object', additionalProperties: true } },
         assets: { type: 'array', items: { type: 'object', additionalProperties: true } },
       },
     },
@@ -2304,6 +2554,25 @@ const unityAssetSearch = {
   },
   async execute(args, exec) {
     const projectRoot = resolveProjectRoot(args.project_path, exec)
+    // The upstream shape is `q` + `range` + `fields`; the legacy filters are
+    // translated into the same query so both styles answer identically.
+    if (args.q !== undefined || args.range !== undefined || args.fields !== undefined) {
+      const result = await searchAssetsByQuery(projectRoot, {
+        q: typeof args.q === 'string' && args.q.trim() !== '' ? args.q : legacyAssetQuery(args),
+        range: args.range ?? (Number.isInteger(args.limit) ? `1-${args.limit}` : '1-20'),
+        fields: args.fields,
+        rescan: args.rescan === true,
+      })
+      return {
+        text: result.text,
+        total: result.total,
+        start: result.start ?? 0,
+        end: result.end ?? 0,
+        partial: result.partial === true,
+        rows: result.rows ?? [],
+        assets: [],
+      }
+    }
     const result = await searchAssets(projectRoot, {
       type: args.type,
       name: args.name,
@@ -2315,7 +2584,10 @@ const unityAssetSearch = {
     return {
       text: formatAssetSearch(result),
       total: result.total,
+      start: 0,
+      end: 0,
       partial: result.partial === true,
+      rows: [],
       assets: result.assets,
     }
   },
@@ -2338,6 +2610,7 @@ const unityYamlRead = {
     path: {
       type: 'string',
       description: 'Project-relative asset path, for example Assets/Prefabs/Player.prefab.',
+      required: true,
     },
     object: {
       type: 'string',
@@ -2348,10 +2621,45 @@ const unityYamlRead = {
       default: 2,
       description: 'Nesting depth to render (0..4, default 2).',
     },
+    max_array_items: {
+      type: 'integer',
+      default: 4,
+      description:
+        'Maximum displayed elements per array (1..1024, default 4, matching upstream); later indices remain ' +
+        'directly addressable.',
+    },
     max_items: {
       type: 'integer',
-      default: 20,
-      description: 'Maximum list items to render per sequence (1..1024, default 20).',
+      description: 'Deprecated alias for `max_array_items`; prefer the upstream name.',
+    },
+    reader: {
+      type: 'string',
+      enum: ['auto', 'default'],
+      default: 'auto',
+      description:
+        'auto uses a matching Skill text reader for non-scene/prefab asset roots; default bypasses them. This bridge ' +
+        'has no Skill text readers, so both values read the Property Tree.',
+    },
+    hierarchy_fields: {
+      type: 'array',
+      items: {
+        type: 'string',
+        enum: [
+          'active',
+          'layer',
+          'prefab_source',
+          'static',
+          'tag',
+          'rect',
+          'world_position',
+          'world_rotation',
+          'world_scale',
+          'components',
+        ],
+      },
+      description:
+        'Inline hierarchy annotations requested from the live Editor (upstream default layer/tag/components; this ' +
+        'bridge annotates only on request and needs the Editor). Disk reads keep serialized fields only.',
     },
     source: {
       type: 'string',
@@ -2381,18 +2689,20 @@ const unityYamlRead = {
     if (args.depth !== undefined && (!Number.isInteger(args.depth) || args.depth < 0 || args.depth > 4)) {
       return { text: 'Error: depth must be an integer from 0 to 4.', path: String(args.path ?? ''), source: 'disk', total: 0 }
     }
-    if (
-      args.max_items !== undefined &&
-      (!Number.isInteger(args.max_items) || args.max_items < 1 || args.max_items > 1024)
-    ) {
-      return { text: 'Error: max_items must be an integer from 1 to 1024.', path: String(args.path ?? ''), source: 'disk', total: 0 }
+    const maxArrayItems = args.max_array_items ?? args.max_items ?? 4
+    if (!Number.isInteger(maxArrayItems) || maxArrayItems < 1 || maxArrayItems > 1024) {
+      return { text: 'Error: max_array_items must be an integer from 1 to 1024.', path: String(args.path ?? ''), source: 'disk', total: 0 }
+    }
+    const reader = args.reader ?? 'auto'
+    if (reader !== 'auto' && reader !== 'default') {
+      return { text: `Error: reader must be auto or default; got '${reader}'.`, path: String(args.path ?? ''), source: 'disk', total: 0 }
     }
     const live = await resolveLiveSource(mode, projectRoot, args.path, { depth: args.depth, object: args.object, exec })
     const result = readYamlText(projectRoot, {
       path: args.path,
       object: args.object,
       depth: args.depth,
-      maxItems: args.max_items,
+      maxItems: maxArrayItems,
       live: live.bundle,
     })
     const notes = []
@@ -2401,9 +2711,43 @@ const unityYamlRead = {
       // Falling back silently would let a stale value pass as the live one.
       notes.push(`(${live.failure}; showing the file on disk instead)`)
     }
+    // Hierarchy annotations come from the Editor's Property Tree projection, not
+    // from the serialized text: an unsaved rename or a computed world position
+    // is not in the file. Read them as a separate, clearly-labelled section.
+    const hierarchy = await readHierarchyAnnotations(args, projectRoot, mode, maxArrayItems)
+    if (hierarchy !== null) notes.push(hierarchy)
     const text = notes.length === 0 ? result.text : `${result.text}\n\n${notes.join('\n')}`
     return { text, path: result.path, source: result.source, total: result.total }
   },
+}
+
+/**
+ * The upstream `hierarchy_fields` projection: ask the live Property Tree for the
+ * requested annotations and render the returned tree.
+ *
+ * Disk reads cannot answer it (the annotations are computed in the Editor), and
+ * a missing Editor is reported instead of silently dropped. `null` means "the
+ * caller did not ask for annotations".
+ */
+async function readHierarchyAnnotations(args, projectRoot, mode, maxArrayItems) {
+  const fields = Array.isArray(args.hierarchy_fields) ? args.hierarchy_fields.filter((field) => typeof field === 'string' && field !== '') : []
+  if (fields.length === 0) return null
+  if (mode === 'disk') {
+    return 'Hierarchy annotations need the live Editor; a disk read shows serialized fields only.'
+  }
+  try {
+    const client = await getClient(describeTarget({ projectRoot }))
+    const request = JSON.stringify({
+      target: { path: String(args.path) },
+      maxDepth: args.depth ?? 2,
+      maxArrayItems,
+      hierarchyFields: fields,
+    })
+    const envelope = await client.call('property_tree_read', request, { timeoutMs: 60_000 })
+    return `Hierarchy annotations (${fields.join(', ')}):\n${formatSceneTree(parseTree(envelope.message))}`
+  } catch (error) {
+    return `Hierarchy annotations unavailable: ${String(error?.message ?? error)}`
+  }
 }
 
 /**
@@ -2454,6 +2798,12 @@ const unityYamlSearch = {
         'Project-relative file or folder to search. A file scope can be answered by the live Editor; a folder or an ' +
         'omitted scope searches the files on disk. Omit to search the whole project.',
     },
+    path: {
+      type: 'string',
+      description:
+        'Upstream name for the asset-qualified search scope (`Assets/.../Light.asset` or a child path); alias of ' +
+        '`scope`. `scope` wins when both are given.',
+    },
     match_fields: {
       type: 'string',
       description:
@@ -2482,6 +2832,7 @@ const unityYamlSearch = {
         text: { type: 'string' },
         matches: { type: 'array', items: { type: 'object', additionalProperties: true } },
         scanned: { type: 'integer' },
+        skipped: { type: 'integer' },
       },
     },
     render: (_args, value) => [{ type: 'text', text: value.text }],
@@ -2496,20 +2847,25 @@ const unityYamlSearch = {
     // A search has no object selector, so the live text is only used when the
     // caller named one; without it the live source explains itself and the
     // search reads disk, exactly like `source: disk`.
-    const { bundle, failure } = await resolveLiveSource(args.source ?? 'auto', projectRoot, args.scope, {
+    // `path` is the upstream name for an asset-qualified scope; `scope` is this
+    // bridge's older, broader spelling. Both select the same search root.
+    const scope = args.scope ?? args.path
+    // caller named one; without it the live source explains itself and the
+    // search reads disk, exactly like `source: disk`.
+    const { bundle, failure } = await resolveLiveSource(args.source ?? 'auto', projectRoot, scope, {
       object: args.object,
       exec,
     })
     const result = searchYamlFiles(projectRoot, {
       query,
-      scope: args.scope,
+      scope,
       limit: args.limit,
       matchFields: args.match_fields,
       live: bundle,
     })
     // Same contract as unity_yaml_read: a fallback is stated, never silent.
     const text = failure === null ? result.text : `${result.text}\n(${failure}; searched the files on disk instead)`
-    return { text, matches: result.matches ?? [], scanned: result.scanned ?? 0 }
+    return { text, matches: result.matches ?? [], scanned: result.scanned ?? 0, skipped: result.skipped ?? 0 }
   },
 }
 
@@ -2703,6 +3059,291 @@ const unityRelease = {
  */
 function defaultFetch() {
   return typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined
+}
+
+// ─── unity_ref_search / unity_code_usages / unity_dialog ────────────────────
+
+const unityRefSearch = {
+  name: 'unity_ref_search',
+  description:
+    'Query the indexed Unity asset graph from a project-relative asset path. `references` finds incoming usages; ' +
+    '`dependencies` finds outgoing dependencies. Results group by asset and include the hierarchy/component/field ' +
+    'location. Missing results are qualified by the graph freshness line: a cold project is scanned once, and only a ' +
+    'machine without the SQLite index falls back to the on-disk derivation.',
+  parameters: {
+    project_path: PROJECT_PATH,
+    asset_path: {
+      type: 'string',
+      description: 'Project-relative asset path, for example Assets/Prefabs/Player.prefab.',
+      required: true,
+    },
+    direction: {
+      type: 'string',
+      enum: ['references', 'dependencies'],
+      description: '`references` follows incoming usages; `dependencies` follows outgoing dependencies.',
+      required: true,
+    },
+    max_depth: {
+      type: 'integer',
+      description: 'Relationship depth to walk (1..10, default 1).',
+    },
+    type_filter: {
+      type: 'string',
+      description:
+        'Optional `|`-separated asset types to keep, for example scene|prefab. Unknown names are refused rather ' +
+        'than ignored.',
+    },
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { text: { type: 'string' } },
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+  },
+  async execute(args, exec) {
+    const projectRoot = resolveProjectRoot(args.project_path, exec)
+    const result = await refSearch(projectRoot, {
+      assetPath: args.asset_path,
+      direction: args.direction,
+      maxDepth: args.max_depth,
+      typeFilter: args.type_filter,
+    })
+    return { text: result.text }
+  },
+}
+
+/** Mirrors `src/unity-code-usages.js` MAX_RESULTS_LIMIT without duplicating the module import. */
+const MAX_RESULTS_LIMIT_DISPLAY = 400
+
+const unityCodeUsages = {
+  name: 'unity_code_usages',
+  description:
+    'Find serialized uses of a C# script, the types it declares, or one of their members in scenes, prefabs and ' +
+    'assets. Check this alongside code references before renaming, moving or deleting a type, serialized field, ' +
+    'UnityEvent handler or AnimationEvent method; zero code references alone is insufficient. Without `member` this ' +
+    'returns component attach points and ScriptableObject instances (by script GUID).',
+  parameters: {
+    project_path: PROJECT_PATH,
+    file_path: {
+      type: 'string',
+      description: 'The .cs script, for example Assets/Scripts/PlayerController.cs.',
+      required: true,
+    },
+    member: {
+      type: 'string',
+      description: 'Optional method or serialized-field name to look for inside those components.',
+    },
+    max_results: {
+      type: 'integer',
+      description: `Maximum results to report (1..${MAX_RESULTS_LIMIT_DISPLAY}, default 100).`,
+    },
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { text: { type: 'string' } },
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+  },
+  async execute(args, exec) {
+    const projectRoot = resolveProjectRoot(args.project_path, exec)
+    const result = await codeUsages(projectRoot, {
+      filePath: args.file_path,
+      member: args.member,
+      maxResults: args.max_results,
+    })
+    return { text: result.text }
+  },
+}
+
+const DIALOG_ACTIONS = ['list', 'click']
+
+function formatDialogs(dialogs) {
+  if (!Array.isArray(dialogs) || dialogs.length === 0) return 'No native modal dialogs were found for that editor.'
+  const lines = [`Native modal dialogs: ${dialogs.length}`]
+  for (const dialog of dialogs) {
+    lines.push(
+      `- ${dialog.dialogId} (hwnd ${dialog.hwnd})${dialog.blocked ? ' [blocks the main thread]' : ''}\n` +
+        `  title: ${dialog.title || '<empty>'}\n` +
+        `  message: ${dialog.message || '<empty>'}`,
+    )
+    for (const choice of dialog.choices ?? []) lines.push(`  choice ${choice.id}: ${choice.label}`)
+  }
+  return lines.join('\n')
+}
+
+const unityDialog = {
+  name: 'unity_dialog',
+  description:
+    'List or dismiss the native modal dialogs that block the Unity Editor main thread (save/reload prompts, Safe ' +
+    'Mode, scene-backup recovery, licence dialogs). Runs a Windows-native sidecar, so it answers while Unity itself ' +
+    'cannot. Windows only; needs the .NET 8+ runtime on PATH and builds the helper on first use.',
+  parameters: {
+    project_path: PROJECT_PATH,
+    action: {
+      type: 'string',
+      enum: DIALOG_ACTIONS,
+      default: 'list',
+      description: "'list' (default) reports the open dialogs; 'click' invokes one choice and waits for the dialog to close.",
+    },
+    pid: {
+      type: 'integer',
+      description: 'Editor process id. Defaults to the pid reported by dsh_health; pass it only to target another editor.',
+    },
+    dialog_id: {
+      type: 'string',
+      description: "dialogId from action 'list'; required for action 'click'.",
+    },
+    choice_id: {
+      type: 'string',
+      description: "choiceId of that dialog's choices; required for action 'click'.",
+    },
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string' },
+        // Optional capability: false + reason instead of throwing, so a
+        // macOS/Linux session or a machine without .NET still gets an answer.
+        available: { type: 'boolean' },
+        reason: { type: 'string' },
+        pid: { type: 'integer' },
+        dialogs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              dialogId: { type: 'string' },
+              hwnd: { type: 'integer' },
+              title: { type: 'string' },
+              message: { type: 'string' },
+              blocked: { type: 'boolean' },
+              choices: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: { id: { type: 'string' }, label: { type: 'string' } },
+                },
+              },
+            },
+          },
+        },
+        clicked: { type: 'boolean' },
+        status: { type: 'string' },
+        message: { type: 'string' },
+      },
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+  },
+  async execute(args, exec) {
+    const action = args.action ?? 'list'
+    if (!DIALOG_ACTIONS.includes(action)) {
+      return { text: `Error: action must be list or click; got '${action}'.`, available: true, reason: '', pid: 0, dialogs: [], clicked: false, status: 'invalid_params', message: '' }
+    }
+    // `dsh_health` is answered by the native broker, so it still works while a
+    // modal dialog holds the Unity main thread. Older brokers omit the pid; the
+    // `status` envelope carries one too (the same pid the broker reports), so
+    // fall back to it instead of demanding an explicit `pid`.
+    const target = targetFor(args, exec)
+    let pid = Number.isInteger(args.pid) ? args.pid : 0
+    if (!pid) {
+      try {
+        const health = await editorHealth(target, { getClient })
+        pid = Number.isInteger(health?.pid) ? health.pid : 0
+      } catch {
+        pid = 0
+      }
+    }
+    if (!pid) {
+      try {
+        const client = await getClient(target)
+        const envelope = await client.call('status', '', { timeoutMs: 10_000 })
+        pid = Number.isInteger(envelope.processId) ? envelope.processId : 0
+      } catch {
+        pid = 0
+      }
+    }
+    if (!pid) {
+      return {
+        text: 'Error: the editor process id is unknown; pass `pid` explicitly (dsh_health was unavailable).',
+        available: false,
+        reason: 'no_pid',
+        pid: 0,
+        dialogs: [],
+        clicked: false,
+        status: 'no_pid',
+        message: '',
+      }
+    }
+    try {
+      if (action === 'click') {
+        if (!args.dialog_id || !args.choice_id) {
+          return {
+            text: 'Error: action "click" requires dialog_id and choice_id (from action "list").',
+            available: true,
+            reason: 'invalid_params',
+            pid,
+            dialogs: [],
+            clicked: false,
+            status: 'invalid_params',
+            message: '',
+          }
+        }
+        const result = await clickDialog({ pid, dialogId: args.dialog_id, choiceId: args.choice_id })
+        return {
+          text: result.clicked
+            ? `Dialog ${args.dialog_id}: choice ${args.choice_id} invoked; ${result.status}.`
+            : `Dialog ${args.dialog_id}: choice ${args.choice_id} was not invoked (${result.status}).`,
+          available: true,
+          reason: '',
+          pid,
+          dialogs: [],
+          clicked: result.clicked === true,
+          status: result.status ?? '',
+          message: result.message ?? '',
+        }
+      }
+      const { dialogs } = await listDialogs({ pid })
+      return {
+        text: formatDialogs(dialogs),
+        available: true,
+        reason: '',
+        pid,
+        dialogs,
+        clicked: false,
+        status: '',
+        message: '',
+      }
+    } catch (error) {
+      if (error instanceof SidecarUnavailable || DESKTOP_SIDECAR_CODES.includes(error?.code)) {
+        const code = error.code ?? 'unavailable'
+        const hint =
+          code === 'no_dotnet'
+            ? ' Install the .NET 8+ runtime and retry.'
+            : code === 'unsupported_platform'
+              ? ' Native dialog automation is Windows-only.'
+              : ''
+        return {
+          text: `Unity dialogs: unavailable (${code}).${hint}`,
+          available: false,
+          reason: code,
+          pid,
+          dialogs: [],
+          clicked: false,
+          status: code,
+          message: '',
+        }
+      }
+      throw error
+    }
+  },
 }
 
 const unityOfflineDocs = {
@@ -2907,6 +3548,8 @@ export const toolDefinitions = [
   unityConsoleLog,
   unityRecompile,
   unityTest,
+  unityTestList,
+  unityTestRun,
   unityAsset,
   unityAssetGraph,
   unityCapture,
@@ -2917,6 +3560,9 @@ export const toolDefinitions = [
   unityYamlSearch,
   unityLock,
   unityRelease,
+  unityRefSearch,
+  unityCodeUsages,
+  unityDialog,
   unityOfflineDocs,
 ]
 

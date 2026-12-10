@@ -99,12 +99,12 @@ test('async is injected only into the tools Locus allows to run in the backgroun
     assert.deepEqual(definition.parameters.properties.async.enum, ['sync', 'async', 'notify'])
     assert.equal(definition.parameters.properties.async.default, 'sync')
   }
-  for (const name of ['unity_run_states', 'unity_capture', 'unity_recompile']) {
+  for (const name of ['unity_run_states', 'unity_capture_viewport', 'unity_recompile']) {
     const definition = definitions.find((entry) => entry.name === name)
     assert.equal(definition.parameters.properties.async, undefined)
   }
   const injected = withAsyncParameter({
-    name: 'unity_capture',
+    name: 'unity_capture_viewport',
     parameters: { type: 'object', properties: {} },
   })
   assert.equal(injected.parameters.properties.async, undefined)

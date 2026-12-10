@@ -160,22 +160,22 @@ test('unity_execute rejects a non-boolean enable_non_public_access', async () =>
   })
 })
 
-test('unity_play_mode returns the matching-mode wording', async () => {
+test('unity_set_play_mode returns the matching-mode wording', async () => {
   await withFakeClient(async () => {
-    const result = await tools.unity_play_mode.execute({ mode: 'edit' }, execContext())
+    const result = await tools.unity_set_play_mode.execute({ mode: 'edit' }, execContext())
     assert.equal(result.status, 'editing')
     assert.equal(result.text, 'Unity Editor is already in Edit Mode (editing).')
-    await assert.rejects(tools.unity_play_mode.execute({ mode: 'pause' }, execContext()), /Invalid mode/)
+    await assert.rejects(tools.unity_set_play_mode.execute({ mode: 'pause' }, execContext()), /Invalid mode/)
   })
 })
 
-test('unity_console_log validates levels and renders entries', async () => {
+test('unity_get_console_log validates levels and renders entries', async () => {
   await withFakeClient(
     async () => {
-      const result = await tools.unity_console_log.execute({ levels: ['error'], limit: 10 }, execContext())
+      const result = await tools.unity_get_console_log.execute({ levels: ['error'], limit: 10 }, execContext())
       assert.match(result.text, /Unity Console: 1 entry \(1 matched, 1 unique\)/)
       assert.match(result.text, /\[error\] NullReferenceException/)
-      await assert.rejects(tools.unity_console_log.execute({ level: 'fatal' }, execContext()), /Invalid level/)
+      await assert.rejects(tools.unity_get_console_log.execute({ level: 'fatal' }, execContext()), /Invalid level/)
     },
     {
       onMessage: (request, _helpers, socket) => {

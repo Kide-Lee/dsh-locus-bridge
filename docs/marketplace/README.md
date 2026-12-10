@@ -17,7 +17,7 @@
 | 字段 | 取值与理由 |
 |---|---|
 | `category` | `dev`（Development & Runtime）。库里 4 个 Unity 条目都在 `tools`，但那几行走的是 MCP 或官方 unity CLI，卖点是"加工具"；本插件接管的是编译 / 域重载 / Play 循环，属于运行时。分类选偏了不会被打回，维护者会直接改 |
-| `description.en` | 必填。只写代码里能核实的事实：18 个 `unity_*` 工具（另加 5 个 `code_*`，合计 23 个）、主线程 C# 执行、域重载、revision 守卫、场景属性树 |
+| `description.en` | 必填。只写代码里能核实的事实：23 个 `unity_*` 工具（另加 5 个 `code_*`，合计 28 个）、主线程 C# 执行、域重载、revision 守卫、场景属性树 |
 | `description.zh` | 可选（缺了维护者会补），但本仓库本来就是中文项目，直接给出更省事 |
 | `icon` / `tarball` / `screenshots` | 全部可选。见下方"还能做但没做的" |
 
@@ -33,7 +33,7 @@
 | `dsh.bundle` 在仓库根 | ✅ `package.json` → `dsh.bundle.patch: ./cordis.patch.yml`，文件存在 |
 | 仓库满 1 天 | ⏳ 创建于 2026-11-10 01:24 UTC，UTC 2026-11-11 01:24（北京时间 11 日 09:24）达标 |
 | `awesome-lint` / 站点构建 | ✅ 见下方本地校验 |
-| 真实可用的代码 | ✅ 32 个模块、71 个测试、Rust 移植版 broker |
+| 真实可用的代码 | ✅ 完整模块与测试套件、Rust 移植版 broker |
 
 仓库年龄这一项**不需要你推空提交或关掉重开**：`regate.yml` 每 6 小时重跑一次带
 `/days old/` 措辞的失败，veto 会自己翻绿。要一次全绿就在北京时间 11 日 09:24 之后再开 PR。

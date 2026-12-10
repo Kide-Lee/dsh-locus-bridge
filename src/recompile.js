@@ -14,45 +14,74 @@
 //        recompile_result_operation_mismatch → another compile owns the register
 //   3. If the editor was already compiling, `request_recompile` answers
 //      `recompile_in_progress; operation_id=<id>; …`: adopt that operation.
+//
+// The control flow mirrors upstream `unity_bridge/mod.rs`
+// (`recompile_and_wait`, ~L7598-7794) rather than the older "one request and
+// wait" model:
+//
+//   * Before requesting, an already-running reload is waited out
+//     (`wait_for_existing_reload`), so a compile this caller did not start is
+//     never mistaken for its own.
+//   * An adopted compile is watched, then THIS caller requests its own compile:
+//     the adopted one may have started before the current sources were on disk.
+//     A second `recompile_in_progress` after that wait is a failure, not a
+//     third adoption (`adopted_operation` is a boolean upstream).
+//   * `native_main_thread_unresponsive` means the request never reached Unity's
+//     main thread; it is awaited until the editor loop pumps and then resent.
+//   * `not_needed` is settled: wait until Unity is neither compiling nor
+//     importing (two consecutive idle reads, up to 120s), and if the
+//     convergence serial advanced, report the follow-up compile as compiled.
+//   * A whole-operation ceiling (`RECOMPILE_TOTAL_TIMEOUT = 300s`) bounds
+//     everything; a separate 180s budget bounds continuous main-thread
+//     unresponsiveness, because compiles and imports legitimately hold the
+//     main thread for tens of seconds.
 
 import { randomUUID } from 'node:crypto'
 import { getClient } from './client-pool.js'
+import { editorHealth } from './health.js'
 import { hotReload } from './hotreload.js'
 import { LocusError } from './locus-client.js'
 import { BROKER_ERRORS } from './protocol.js'
 
-/**
- * Poll cadence, from upstream's recompile loop (`sleep(500ms)` between
- * `get_compile_result` reads). 1s made a run of tolerated register mismatches
- * take twice as long as the desktop client would.
- */
+/** Poll cadence, from upstream's recompile loop (`sleep(500ms)`). */
 const POLL_INTERVAL_MS = 500
-/**
- * Per-read timeout for the compile-result register, from upstream
- * `RECOMPILE_POLL_TIMEOUT`. A read is idempotent and the register answers it
- * while the main thread is away, so a slow answer means "busy", never "dead":
- * a long timeout only makes each iteration slow, which is what let a finished
- * compile keep this loop running for minutes.
- */
+/** Per-read timeout for the compile-result register (`RECOMPILE_POLL_TIMEOUT`). */
 const POLL_TIMEOUT_MS = 4_000
 /**
  * Consecutive operation-mismatch reads tolerated before declaring the register
- * taken over, from upstream `RECOMPILE_OPERATION_MISMATCH_LIMIT`. Unity can
- * answer mismatch for a moment while our own compile is still being registered,
- * so one read is not proof that another request replaced us.
+ * taken over (`RECOMPILE_OPERATION_MISMATCH_LIMIT = 20`). Unity can answer
+ * mismatch for a moment while our own compile is still being registered.
  */
 const OPERATION_MISMATCH_LIMIT = 20
-/**
- * How long to wait for the start acknowledgement.
- *
- * Upstream `RECOMPILE_START_CONFIRM_TIMEOUT` is 90s, after which it switches to
- * reconciling the persisted compile state. Waiting much longer only delays the
- * fallback: the compile is already running either way, and the converge loop
- * reports the real outcome. Kept well under the converge budget so a request
- * queued behind a busy editor still produces an answer.
- */
+/** `RECOMPILE_START_CONFIRM_TIMEOUT`: after this, reconcile the persisted state. */
 const DEFAULT_START_TIMEOUT_MS = 90_000
+/**
+ * `RECOMPILE_TOTAL_TIMEOUT`: one recompile may not take longer than this in
+ * total, however busy the editor is.
+ */
 const DEFAULT_CONVERGE_TIMEOUT_MS = 300_000
+/**
+ * `RECOMPILE_UNRESPONSIVE_BUDGET`: continuous main-thread unresponsiveness one
+ * recompile tolerates. Compiles, imports and post-reload initializers
+ * legitimately hold the main thread for tens of seconds; only a stall past this
+ * budget ends the wait.
+ */
+const DEFAULT_UNRESPONSIVE_BUDGET_MS = 180_000
+/** `RECOMPILE_BUSY_PERIODIC_CHECK`: how often a healthy-looking loop re-checks health. */
+const BUSY_PERIODIC_CHECK_MS = 5_000
+/** `RECOMPILE_BUSY_RECHECK_INTERVAL`: re-check cadence while the main thread is away. */
+const BUSY_RECHECK_MS = 1_000
+/**
+ * After a "not needed" verdict, how long to wait for Unity to finish any
+ * compile or import that follows it, and how many consecutive idle reads
+ * (500ms apart) count as settled (`RECOMPILE_SETTLE_TIMEOUT` /
+ * `RECOMPILE_SETTLE_IDLE_READS`).
+ */
+const SETTLE_TIMEOUT_MS = 120_000
+const SETTLE_IDLE_READS = 2
+const SETTLE_POLL_MS = 500
+/** How long an already-running reload may take before the request is refused. */
+const EXISTING_RELOAD_TIMEOUT_MS = 180_000
 
 const CONVERGED = new Set(['ok', 'not_needed'])
 const PENDING = new Set(['starting', 'pending'])
@@ -251,7 +280,7 @@ export function recompilePayload({ syncMode = 'none', paths = [], reason = '', o
 
 /** Extract `operation_id=<id>` from a `recompile_in_progress; …` rejection. */
 export function adoptedOperationId(error) {
-  const text = String(error ?? '')
+  const text = String(error ?? '').trim()
   if (!text.startsWith('recompile_in_progress')) return null
   const match = /operation_id=([^;\s]*)/.exec(text)
   return match && match[1].trim() ? match[1].trim() : null
@@ -288,6 +317,10 @@ function isTransportFailure(error) {
   return error instanceof LocusError && (error.notExecuted || error.code === undefined)
 }
 
+function isRequestTimeout(error) {
+  return error?.message === 'locus_request_timeout' || error?.code === BROKER_ERRORS.REQUEST_TIMED_OUT
+}
+
 async function sleep(ms, signal) {
   if (signal?.aborted) throw new Error('cancelled')
   await new Promise((resolve) => {
@@ -302,187 +335,517 @@ async function sleep(ms, signal) {
   if (signal?.aborted) throw new Error('cancelled')
 }
 
+/** Health snapshot, or null when the broker cannot answer it (older broker). */
+async function tryHealth(target) {
+  try {
+    return await editorHealth(target, { getClient, captureStack: false })
+  } catch {
+    return null
+  }
+}
+
+/**
+ * One recompile's main-thread liveness budget, mirroring upstream
+ * `EditorBusyTracker`: `check` returns true while the main thread is away but
+ * still within the 180s budget, false when it pumps, and throws once waiting
+ * stops being reasonable.
+ */
+class EditorBusyTracker {
+  constructor({ budgetMs, signal }) {
+    this.budgetMs = budgetMs
+    this.signal = signal
+    this.awaySince = 0
+    this.lastCheck = 0
+    // Older brokers answer no health request at all. Without that evidence the
+    // caller falls back to "how long since a usable compile answer" so a silent
+    // editor still fails instead of waiting for the total budget.
+    this.healthAvailable = false
+    this.lastAnswerAt = Date.now()
+  }
+
+  async check(target) {
+    const health = await tryHealth(target)
+    this.lastCheck = Date.now()
+    if (health) this.healthAvailable = true
+    if (!health || health.responsive !== false) {
+      this.awaySince = 0
+      return false
+    }
+    if (this.awaySince === 0) this.awaySince = Date.now()
+    const awayFor = Date.now() - this.awaySince
+    if (awayFor >= this.budgetMs) {
+      throw await convergenceTimeout(target, {
+        reason: 'the editor reports itself unresponsive',
+        elapsedMs: awayFor,
+        budgetMs: this.budgetMs,
+        health,
+      })
+    }
+    return true
+  }
+
+  async checkPeriodically(target) {
+    if (this.lastCheck && Date.now() - this.lastCheck < BUSY_PERIODIC_CHECK_MS) return
+    await this.check(target)
+  }
+}
+
+/** A failure that says how long it waited, what state it last saw, and why. */
+async function convergenceTimeout(target, { last, activeId, reason, elapsedMs, budgetMs, health }) {
+  const evidence = health ?? (await tryHealth(target))
+  const diagnosis = evidence?.diagnosis ? ` Editor health: ${evidence.diagnosis}.` : ''
+  const state = last || activeId ? ` (last state "${last ?? 'unknown'}", operation ${activeId ?? 'unknown'})` : ''
+  return new Error(
+    `recompile did not converge within ${Math.max(1, Math.round(budgetMs / 1000))}s` +
+      `${state}: ${reason}; it may still finish in Unity.${diagnosis}`,
+  )
+}
+
+/** Read `session_id` + `converged_serial` without failing the whole call. */
+async function fetchReloadBaseline(target) {
+  try {
+    const state = await readReloadState(target, { timeoutMs: POLL_TIMEOUT_MS })
+    return {
+      sessionId: typeof state.session_id === 'string' ? state.session_id : '',
+      convergedSerial: Number.isFinite(state.converged_serial) ? Number(state.converged_serial) : 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * A compile that ran after the request rebuilt and loaded assemblies: the
+ * serial only advances once new assemblies are loaded (or the editor process
+ * changed, which also loaded the current sources). Mirrors upstream
+ * `follow_up_compile_converged`.
+ */
+function followUpCompileConverged(baseline, settled) {
+  if (!baseline || !settled) return false
+  const settledSession = typeof settled.session_id === 'string' ? settled.session_id : ''
+  if (baseline.sessionId === settledSession) {
+    const serial = Number(settled.converged_serial)
+    return Number.isFinite(serial) && serial > baseline.convergedSerial
+  }
+  return settledSession.length > 0
+}
+
+/**
+ * Wait for an already-running reload before requesting another compile,
+ * mirroring upstream `wait_for_existing_reload`. A compile this caller did not
+ * start must never be mistaken for its own, and requesting during a reload only
+ * queues work behind it.
+ */
+async function waitForExistingReload(target, context) {
+  const first = await tryReadReloadState(target)
+  if (!first || (first.is_compiling !== true && first.is_updating !== true)) {
+    return { observed: false, compileConverged: false }
+  }
+  context.onPhase('Waiting for the reload already in progress')
+  const before = await fetchReloadBaseline(target)
+  const settled = await waitUntilIdle(target, context, EXISTING_RELOAD_TIMEOUT_MS)
+  if (!settled) {
+    throw await convergenceTimeout(target, {
+      reason: 'an existing reload did not finish',
+      elapsedMs: EXISTING_RELOAD_TIMEOUT_MS,
+      budgetMs: EXISTING_RELOAD_TIMEOUT_MS,
+    })
+  }
+  const after = await fetchReloadBaseline(target)
+  return {
+    observed: true,
+    compileConverged: Boolean(before && after && followUpCompileConverged(before, { session_id: after.sessionId, converged_serial: after.convergedSerial })),
+  }
+}
+
+async function tryReadReloadState(target) {
+  try {
+    return await readReloadState(target, { timeoutMs: POLL_TIMEOUT_MS })
+  } catch {
+    return null
+  }
+}
+
+/** Wait until Unity is neither compiling nor importing (two consecutive idle reads). */
+async function waitUntilIdle(target, context, maxMs) {
+  const started = Date.now()
+  let idleReads = 0
+  while (Date.now() - started < maxMs && Date.now() < context.hardDeadline) {
+    let state
+    try {
+      state = await readReloadState(target, {
+        timeoutMs: POLL_TIMEOUT_MS,
+        deadline: Math.min(context.hardDeadline, Date.now() + POLL_TIMEOUT_MS * 2),
+      })
+    } catch {
+      idleReads = 0
+      await context.busy.checkPeriodically(target)
+      await sleep(SETTLE_POLL_MS, context.signal)
+      continue
+    }
+    if (state.is_compiling === true || state.is_updating === true) {
+      idleReads = 0
+    } else if (++idleReads >= SETTLE_IDLE_READS) {
+      return state
+    }
+    await sleep(SETTLE_POLL_MS, context.signal)
+  }
+  return null
+}
+
+/**
+ * Phase 1: ask for the compile and classify the acknowledgement exactly like
+ * upstream `classify_recompile_start_response`.
+ *
+ * @returns {Promise<{kind:'started'|'unconfirmed'|'reload_boundary'|'not_sent'|'in_progress'|'error', operationId?:string, error?:string}>}
+ */
+async function requestStart(target, request, { startTimeoutMs, onPhase }) {
+  let first
+  try {
+    first = await getClient(target)
+  } catch (error) {
+    // The connection died while the (re)load started; the register still knows.
+    if (isTransportFailure(error) || isRequestTimeout(error)) return { kind: 'unconfirmed' }
+    throw error
+  }
+
+  let response
+  try {
+    response = await first.request('request_recompile', request, { timeoutMs: startTimeoutMs })
+  } catch (error) {
+    if (isRequestTimeout(error)) {
+      // Upstream gives up after RECOMPILE_START_CONFIRM_TIMEOUT and reconciles
+      // the persisted register instead of failing: the reply is queued behind
+      // the very work it asked for.
+      onPhase('Start acknowledgement not observed; reconciling the persisted compile state')
+      return { kind: 'unconfirmed' }
+    }
+    if (isTransportFailure(error)) return { kind: 'unconfirmed' }
+    if (isTransientBrokerError(error?.code ?? error?.message)) return { kind: 'reload_boundary' }
+    throw error
+  }
+
+  if (response.ok) {
+    const message = String(response.message ?? '').trim()
+    if (message === 'recompile_started') return { kind: 'started' }
+    throw new LocusError(`Unity 没有开始编译。启动确认返回了意外状态：${message || '<empty>'}`)
+  }
+
+  const error = String(response.error ?? 'Unity 没有开始编译。启动确认失败。').trim()
+  if (isTransientBrokerError(error)) return { kind: 'reload_boundary' }
+  if (isBusyError(error)) return { kind: 'not_sent' }
+  const inProgress = adoptedOperationId(error)
+  if (inProgress) return { kind: 'in_progress', operationId: inProgress }
+  if (error.startsWith('recompile_in_progress') || error.includes('重编译请求正在进行中')) {
+    return { kind: 'in_progress', operationId: undefined }
+  }
+  throw new LocusError(error)
+}
+
+/**
+ * After a `native_main_thread_unresponsive` rejection: wait until the editor
+ * loop pumps again (or waiting stops being reasonable), then let the caller
+ * resend the request. Mirrors upstream `wait_for_editor_loop`.
+ */
+async function waitForEditorLoop(target, context) {
+  for (;;) {
+    if (Date.now() >= context.hardDeadline) {
+      throw await convergenceTimeout(target, {
+        reason: 'the editor loop did not resume before the total time budget ran out',
+        elapsedMs: Date.now() - context.startedAt,
+        budgetMs: context.totalTimeoutMs,
+      })
+    }
+    await sleep(BUSY_RECHECK_MS, context.signal)
+    if (!(await context.busy.check(target))) return
+  }
+}
+
+/**
+ * Phase 2: poll one operation's register until it is terminal, mirroring
+ * upstream `poll_recompile_outcome`.
+ *
+ * @returns {Promise<{status:'ok'|'not_needed'|'error'|'superseded', message:string}>}
+ */
+async function pollOutcome(target, operationId, context, { adopting = false, disconnected = false } = {}) {
+  let mismatches = 0
+  let last = 'starting'
+  let bridgeDown = disconnected
+
+  while (Date.now() < context.hardDeadline) {
+    // Without health evidence, "no usable answer" is the only signal that the
+    // editor is not making progress; bound it by the same 180s budget.
+    if (
+      !context.busy.healthAvailable &&
+      Date.now() - context.busy.lastAnswerAt >= context.unresponsiveBudgetMs
+    ) {
+      throw await convergenceTimeout(target, {
+        reason: 'no usable answer from the compile register',
+        last,
+        activeId: operationId,
+        elapsedMs: Date.now() - context.busy.lastAnswerAt,
+        budgetMs: context.unresponsiveBudgetMs,
+      })
+    }
+    if (bridgeDown) {
+      await sleep(POLL_INTERVAL_MS, context.signal)
+      let pinged = false
+      try {
+        const client = await getClient(target, { deadline: context.hardDeadline })
+        const ping = await client.request('ping', '', { timeoutMs: POLL_TIMEOUT_MS })
+        pinged = ping?.ok === true
+      } catch {
+        pinged = false
+      }
+      if (!pinged) {
+        await context.busy.checkPeriodically(target)
+        continue
+      }
+      context.onPhase('Unity reconnected after domain reload')
+      bridgeDown = false
+    }
+
+    await sleep(POLL_INTERVAL_MS, context.signal)
+    if (Date.now() >= context.hardDeadline) break
+    const remaining = context.hardDeadline - Date.now()
+
+    let reply
+    try {
+      const client = await getClient(target, { deadline: context.hardDeadline })
+      reply = await client.request('get_compile_result', operationId, {
+        timeoutMs: Math.max(1_000, Math.min(POLL_TIMEOUT_MS, remaining)),
+      })
+    } catch (error) {
+      if (isRequestTimeout(error)) {
+        // The broker accepted the read and may still run it on the main thread;
+        // the register is idempotent, so keep the pipe and retry.
+        await context.busy.checkPeriodically(target)
+        continue
+      }
+      bridgeDown = true
+      context.onPhase('Unity bridge lost; reconnecting before re-checking the persisted result')
+      await sleep(POLL_INTERVAL_MS, context.signal)
+      continue
+    }
+
+    if (reply.ok) {
+      context.busy.lastAnswerAt = Date.now()
+      mismatches = 0
+      const value = String(reply.message ?? '').trim()
+      if (PENDING.has(value)) {
+        if (value !== last) context.onPhase(`Compiling (${value})`)
+        last = value
+        await context.busy.checkPeriodically(target)
+        continue
+      }
+      if (value === 'ok') return { status: 'ok', message: value }
+      if (value === 'not_needed') return { status: 'not_needed', message: value }
+      return { status: 'error', message: `unexpected compile result: ${value}` }
+    }
+
+    const error = String(reply.error ?? '').trim()
+    if (error === MISMATCH) {
+      context.busy.lastAnswerAt = Date.now()
+      if (adopting) {
+        return { status: 'error', message: 'the adopted recompile was replaced by another request' }
+      }
+      mismatches += 1
+      if (mismatches >= OPERATION_MISMATCH_LIMIT) {
+        return {
+          status: 'superseded',
+          message: `Unity's compile register belongs to another request; operation ${operationId} was replaced before it reported a result.`,
+        }
+      }
+      continue
+    }
+    if (isBusyError(error)) {
+      context.onPhase('Editor busy; still waiting for the compile result')
+      context.busy.lastAnswerAt = Date.now()
+      if (await context.busy.check(target)) await sleep(BUSY_RECHECK_MS, context.signal)
+      continue
+    }
+    if (isTransientBrokerError(error)) {
+      // Between domains: no answer about the compile yet, so the silent clock
+      // keeps running (only a positive health verdict can reset it). Like a
+      // `starting` read, it clears the mismatch run.
+      mismatches = 0
+      await context.busy.checkPeriodically(target)
+      continue
+    }
+    // Unity's terminal error for the operation (compile errors included).
+    return { status: 'error', message: error }
+  }
+
+  throw await convergenceTimeout(target, {
+    reason: 'the total time budget ran out',
+    last,
+    activeId: operationId,
+    elapsedMs: Date.now() - context.startedAt,
+    budgetMs: context.totalTimeoutMs,
+  })
+}
+
+/**
+ * After `not_needed`, wait until Unity is neither compiling nor importing
+ * (upstream `settle_after_not_needed`). Returns the settled reload state, or
+ * null when the settle window ran out or the state cannot be read.
+ */
+async function settleAfterNotNeeded(target, context) {
+  const settled = await waitUntilIdle(target, context, SETTLE_TIMEOUT_MS)
+  if (!settled) {
+    context.onPhase('Unity kept compiling or importing after a no-op recompile; reporting the verdict as is')
+  }
+  return settled
+}
+
 /**
  * Run one recompile to convergence.
  *
  * @param opts.projectRoot  Unity project root (or `pipe`)
  * @param opts.pipe         explicit pipe
- * @param opts.operationId  caller-supplied id (defaults to a fresh one)
+ * @param opts.operationId  caller-supplied id for the first request (defaults to a fresh one)
  * @param opts.syncMode     'none' | 'targeted' | 'full'
  * @param opts.paths        changed project-relative asset paths
  * @param opts.reason       free-form reason logged by Unity
  * @param opts.signal       abort → stop polling (the compile itself continues)
  * @param opts.onPhase      progress callback (label)
- * @param opts.startTimeoutMs / convergeTimeoutMs
- * @returns {{ operationId, status, message, startedAt, elapsedMs, adopted }}
+ * @param opts.startTimeoutMs       how long to wait for the start acknowledgement
+ * @param opts.convergeTimeoutMs    total ceiling for the whole operation (300s)
+ * @param opts.unresponsiveBudgetMs continuous main-thread stall budget (180s)
+ * @param opts.waitForTrailingCompile settle after `not_needed` (default true)
+ * @returns {{ operationId, status, message, startedAt, elapsedMs, adopted, adoptedOperations,
+ *   followUpCompile?: boolean, trailing?: object }}
  */
 export async function recompile(target, options = {}) {
   const {
     syncMode = 'none',
     paths = [],
     reason = '',
-    operationId = `dsh-${randomUUID()}`,
+    operationId,
     signal,
     onPhase = () => {},
     startTimeoutMs = DEFAULT_START_TIMEOUT_MS,
     convergeTimeoutMs = DEFAULT_CONVERGE_TIMEOUT_MS,
+    // Back-compat with the previous option name; same meaning (silent budget).
+    progressTimeoutMs,
+    unresponsiveBudgetMs = progressTimeoutMs ?? DEFAULT_UNRESPONSIVE_BUDGET_MS,
+    waitForTrailingCompile = true,
   } = options
 
   const changed = normalizeChangedPaths(paths, target.projectRoot ?? options.projectRoot)
-  const request = recompilePayload({ syncMode, paths: changed, reason, operationId })
   const startedAt = Date.now()
-
-  // ── phase 1: start ──────────────────────────────────────────────────────
-  onPhase('Requesting recompile')
-  const first = await getClient(target)
-  // Explicit "we do not know whether it started" state, mirroring upstream's
-  // `RecompileStartAck::Unconfirmed`. Faking this as a broker error string was
-  // wrong twice over: it had to survive exact-match transient classification,
-  // and it read like a real broker refusal in diagnostics.
-  let unconfirmed = false
-  let response
-  try {
-    response = await first.request('request_recompile', request, { timeoutMs: startTimeoutMs })
-  } catch (error) {
-    // A timeout here does NOT mean the compile will not happen: the reply is
-    // queued behind the very work it asked for (a compile already running, or
-    // an AssetDatabase refresh holding the main thread). Upstream
-    // `request_recompile_and_wait_for_start` gives up after
-    // RECOMPILE_START_CONFIRM_TIMEOUT and returns `Unconfirmed`, then reconciles
-    // through the persisted `get_compile_result` register instead of failing.
-    // Reporting a hard failure (what this did: `locus_request_timeout` carries a
-    // code, so it was not seen as a transport failure) threw away a compile that
-    // was in fact running.
-    if (error?.message === 'locus_request_timeout' || error?.code === BROKER_ERRORS.REQUEST_TIMED_OUT) {
-      onPhase('Start acknowledgement not observed; reconciling the persisted compile state')
-      unconfirmed = true
-      response = { ok: false, error: '' }
-    } else if (isTransportFailure(error)) {
-      // The connection died while the (re)load started; the register still knows.
-      unconfirmed = true
-      response = { ok: false, error: '' }
-    } else {
-      throw error
-    }
+  const hardDeadline = startedAt + convergeTimeoutMs
+  const context = {
+    hardDeadline,
+    startedAt,
+    totalTimeoutMs: convergeTimeoutMs,
+    unresponsiveBudgetMs,
+    signal,
+    onPhase,
+    busy: new EditorBusyTracker({ budgetMs: unresponsiveBudgetMs, signal }),
   }
-  let activeId = operationId
+  const adoptedOperations = []
+  let requestId = operationId ?? newOperationId()
   let adopted = false
-  if (!response.ok && !unconfirmed) {
-    const adoptedId = adoptedOperationId(response.error)
-    if (adoptedId) {
-      activeId = adoptedId
-      adopted = true
-      onPhase(`Adopting in-flight compile ${adoptedId}`)
-    } else if (/recompile_in_progress|no active|没有开始编译/i.test(String(response.error))) {
-      // Not an "in progress" owner: keep polling; `get_compile_result` tells
-      // whether a compile is running for this operation (or a stale register).
-      onPhase('Waiting for the compile to start')
-    } else if (!isTransientBrokerError(response.error)) {
-      throw new LocusError(response.error || 'request_recompile failed')
-    }
-  }
+  let outcome = null
+  let followUpCompile = false
 
-  // ── phase 2: converge on a fresh connection ─────────────────────────────
-  const deadline = Date.now() + convergeTimeoutMs
-  let last = 'starting'
-  let mismatches = 0
-  while (Date.now() < deadline) {
-    await sleep(Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())), signal)
-    if (Date.now() >= deadline) break
-    const remaining = deadline - Date.now()
-    let client
-    try {
-      // Bound the reconnect by what is left of the budget: an unbounded
-      // reconnect (~76s worst case) can consume the whole loop on its own, which
-      // is how a finished compile kept this running for minutes.
-      client = await getClient(target, { deadline })
-    } catch {
-      onPhase('Waiting for Unity to reconnect after reload')
+  // Nothing may be requested while a reload this caller did not start is still
+  // running: the ack would be queued behind it and the epoch would be wrong.
+  // Upstream still requests afterwards; the observation only changes the
+  // wording of a `not_needed` verdict (`already_converged`).
+  const existingReload = await waitForExistingReload(target, context)
+
+  for (;;) {
+    if (Date.now() >= hardDeadline) {
+      throw await convergenceTimeout(target, {
+        reason: 'the total time budget ran out before the request was sent',
+        elapsedMs: Date.now() - startedAt,
+        budgetMs: convergeTimeoutMs,
+      })
+    }
+
+    // A compile that converges after a no-op verdict can be recognized by its
+    // advanced convergence serial; read it before the request.
+    const baseline = await fetchReloadBaseline(target)
+    const request = recompilePayload({ syncMode, paths: changed, reason, operationId: requestId })
+
+    onPhase(adopted ? 'Requesting this compile now that the adopted one finished' : 'Requesting recompile')
+    const ack = await requestStart(target, request, {
+      startTimeoutMs: Math.min(startTimeoutMs, hardDeadline - Date.now()),
+      onPhase,
+    })
+
+    if (ack.kind === 'not_sent') {
+      // The broker refused because Unity's main thread was away from the editor
+      // loop; the request never reached Unity, so resend once it pumps.
+      onPhase('Unity main thread is away; waiting for the editor loop before resending')
+      await waitForEditorLoop(target, context)
       continue
     }
-    let reply
-    try {
-      reply = await client.request('get_compile_result', activeId, {
-        timeoutMs: Math.max(1_000, Math.min(POLL_TIMEOUT_MS, remaining)),
-      })
-    } catch (error) {
-      if (isTransportFailure(error)) {
-        onPhase('Editor reloading')
-        continue
-      }
-      throw error
-    }
-    if (reply.ok) {
-      mismatches = 0
-      const value = String(reply.message ?? '').trim()
-      if (PENDING.has(value)) {
-        if (value !== last) onPhase(`Compiling (${value})`)
-        last = value
-        continue
-      }
-      if (CONVERGED.has(value)) {
-        return { operationId: activeId, status: value, message: value, startedAt, elapsedMs: Date.now() - startedAt, adopted }
-      }
-      throw new LocusError(`unexpected compile result: ${value}`)
-    }
-    const error = String(reply.error ?? '').trim()
-    if (error === MISMATCH) {
-      // The register can answer mismatch for a moment while our own compile is
-      // still being registered, so tolerate a run of them like upstream does
-      // rather than calling it superseded on the first read. An adopted compile
-      // is different: someone else owned it and we merely watched.
+
+    if (ack.kind === 'in_progress') {
       if (adopted) {
-        throw new LocusError('the adopted recompile was replaced by another request')
+        throw new LocusError(
+          'Unity recompile status: status=recompile_in_progress; Unity still reports another recompile in progress ' +
+            'after this request waited for it. Retry `unity_recompile` once the other compile finishes.',
+        )
       }
-      mismatches += 1
-      if (mismatches >= OPERATION_MISMATCH_LIMIT) {
-        return {
-          operationId: activeId,
-          status: 'superseded',
-          message: `Unity's compile register belongs to another request; operation ${activeId} was replaced before it reported a result.`,
-          startedAt,
-          elapsedMs: Date.now() - startedAt,
-          adopted,
+      adopted = true
+      adoptedOperations.push(ack.operationId ?? '')
+      onPhase(`Adopting in-flight compile ${ack.operationId ?? '(operation id not reported)'}`)
+      // The outcome belongs to the other request; this one still compiles
+      // afterwards so the CURRENT sources are what loads.
+      await pollOutcome(target, ack.operationId ?? '', context, { adopting: true })
+      requestId = operationId ?? newOperationId()
+      continue
+    }
+
+    outcome = await pollOutcome(target, requestId, context, {
+      adopting: false,
+      disconnected: ack.kind === 'reload_boundary',
+    })
+
+    if (outcome.status === 'not_needed' && waitForTrailingCompile) {
+      const settled = await settleAfterNotNeeded(target, context)
+      if (followUpCompileConverged(baseline, settled)) {
+        // The requested compile was a no-op, but a follow-up compile rebuilt
+        // and loaded assemblies: that IS the convergence the caller wanted.
+        followUpCompile = true
+        outcome = { status: 'ok', message: 'a follow-up compile rebuilt and loaded the assemblies' }
+      } else if (existingReload.observed && existingReload.compileConverged) {
+        outcome = {
+          ...outcome,
+          message:
+            'the reload already in progress converged the project; another compile was unnecessary',
+          alreadyConverged: true,
         }
       }
-      await sleep(POLL_INTERVAL_MS, signal)
-      continue
     }
-    if (isBusyError(error)) {
-      // The editor is compiling, importing or initializing: the register is
-      // still authoritative, so keep waiting (upstream treats this as
-      // EditorBusy, not as a failure).
-      onPhase('Editor busy; still waiting for the compile result')
-      await sleep(POLL_INTERVAL_MS, signal)
-      continue
-    }
-    if (/没有开始编译|no active|not started/i.test(error)) {
-      await sleep(POLL_INTERVAL_MS, signal)
-      continue
-    }
-    if (isTransientBrokerError(error)) {
-      onPhase('Editor reloading')
-      continue
-    }
-    return {
-      operationId: activeId,
-      status: 'error',
-      message: error,
-      startedAt,
-      elapsedMs: Date.now() - startedAt,
-      adopted,
-    }
+    break
   }
-  throw new Error(
-    `recompile did not converge within ${Math.round(convergeTimeoutMs / 1000)}s ` +
-      `(last state "${last}", operation ${activeId}); it may still finish in Unity.`,
-  )
+
+  return {
+    operationId: requestId,
+    status: outcome.status,
+    message: outcome.message,
+    startedAt,
+    elapsedMs: Date.now() - startedAt,
+    adopted: adoptedOperations.length > 0,
+    adoptedOperations,
+    ...(followUpCompile ? { followUpCompile: true } : {}),
+    ...(outcome.alreadyConverged ? { alreadyConverged: true } : {}),
+  }
+}
+
+function newOperationId() {
+  return `dsh-${randomUUID()}`
 }
 
 /** One `get_reload_state` sample (domain generation / convergence serial). */
-export async function readReloadState(target) {
-  const client = await getClient(target)
-  const envelope = await client.call('get_reload_state', '', { timeoutMs: 30_000 })
+export async function readReloadState(target, options = {}) {
+  const client = await getClient(target, options.deadline ? { deadline: options.deadline } : undefined)
+  const envelope = await client.call('get_reload_state', '', { timeoutMs: options.timeoutMs ?? 30_000 })
   try {
     return JSON.parse(envelope.message || '{}')
   } catch (error) {
@@ -490,4 +853,10 @@ export async function readReloadState(target) {
   }
 }
 
-export { POLL_INTERVAL_MS }
+export {
+  POLL_INTERVAL_MS,
+  DEFAULT_CONVERGE_TIMEOUT_MS,
+  DEFAULT_UNRESPONSIVE_BUDGET_MS,
+  SETTLE_TIMEOUT_MS,
+  SETTLE_IDLE_READS,
+}

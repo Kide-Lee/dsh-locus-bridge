@@ -371,6 +371,111 @@ export function selectReferences(db, guid, { limit = 200 } = {}) {
     }))
 }
 
+/**
+ * Both ends of one `refs` row, with each end's asset and the *storing document*
+ * described.
+ *
+ * `selectReferences` answers a single target and returns only the referencing
+ * path, which is enough for "what uses this material" but not for following the
+ * graph: a walk needs the GUID of the asset each edge belongs to in order to
+ * continue from it, and a report needs the serialized location (`from_file_id`)
+ * described by its document. The joins here make one query per walk level
+ * possible instead of one query per node.
+ */
+const EDGE_SELECT = `SELECT r.path AS source_path, src.guid AS source_guid, src.type AS source_type,
+       r.from_file_id, doc.type_name AS from_type_name, doc.name AS from_name,
+       r.to_guid AS target_guid, r.to_file_id, dst.path AS target_path, dst.type AS target_type
+  FROM refs r
+  LEFT JOIN assets src ON src.path = r.path
+  LEFT JOIN assets dst ON dst.guid = r.to_guid
+  LEFT JOIN objects doc ON doc.path = r.path AND doc.file_id = r.from_file_id`
+
+/**
+ * Edges whose target is one of `guids` — the incoming (reference) direction.
+ *
+ * @param {object} db
+ * @param {string[]} guids 32-hex GUIDs; anything else is dropped.
+ * @param {{limit?: number}} [options]
+ * @returns {Array<{sourcePath: string, sourceGuid: string|null, sourceType: string|null,
+ *   fromFileId: number, fromTypeName: string|null, fromName: string|null,
+ *   targetGuid: string, targetPath: string|null, targetType: string|null,
+ *   toFileId: number|null}>}
+ */
+export function selectIncomingEdges(db, guids, { limit = 2000 } = {}) {
+  const wanted = distinctGuids(guids)
+  if (wanted.length === 0) return []
+  const placeholders = wanted.map(() => '?').join(', ')
+  return mapEdges(
+    db
+      .prepare(
+        `${EDGE_SELECT} WHERE r.to_guid IN (${placeholders}) ORDER BY r.path, r.from_file_id LIMIT ${Number(limit)}`,
+      )
+      .all(...wanted),
+  )
+}
+
+/**
+ * Edges stored inside one of `paths` — the outgoing (dependency) direction.
+ *
+ * Keyed by the referencing file rather than the referenced GUID because a `refs`
+ * row belongs to the document that stores it, and the dependency direction starts
+ * from exactly that document.
+ */
+export function selectOutgoingEdges(db, paths, { limit = 2000 } = {}) {
+  const wanted = distinctStrings(paths)
+  if (wanted.length === 0) return []
+  const placeholders = wanted.map(() => '?').join(', ')
+  return mapEdges(
+    db
+      .prepare(`${EDGE_SELECT} WHERE r.path IN (${placeholders}) ORDER BY r.path, r.from_file_id LIMIT ${Number(limit)}`)
+      .all(...wanted),
+  )
+}
+
+/** Distinct lowercased GUIDs, so an `IN (...)` list never repeats a parameter. */
+function distinctGuids(guids) {
+  return distinctStrings((guids ?? []).map((guid) => String(guid ?? '').toLowerCase()))
+}
+
+/** Distinct non-empty strings, in first-seen order. */
+function distinctStrings(values) {
+  const seen = new Set()
+  for (const value of values ?? []) {
+    if (typeof value === 'string' && value !== '') seen.add(value)
+  }
+  return [...seen]
+}
+
+/**
+ * Map raw edge rows to the shape callers use, dropping duplicates.
+ *
+ * `objects` allows the same `file_id` under two class ids (Unity does not
+ * guarantee file ids are unique per file, only per document), so the document
+ * join can multiply one `refs` row; the edge itself is still one reference.
+ */
+function mapEdges(rows) {
+  const seen = new Set()
+  const edges = []
+  for (const row of rows ?? []) {
+    const key = `${row.source_path}\u0000${row.from_file_id}\u0000${row.target_guid}\u0000${row.to_file_id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    edges.push({
+      sourcePath: row.source_path,
+      sourceGuid: row.source_guid ?? null,
+      sourceType: row.source_type ?? null,
+      fromFileId: Number(row.from_file_id),
+      fromTypeName: row.from_type_name ?? null,
+      fromName: row.from_name ?? null,
+      targetGuid: String(row.target_guid ?? '').toLowerCase(),
+      targetPath: row.target_path ?? null,
+      targetType: row.target_type ?? null,
+      toFileId: row.to_file_id === null ? null : Number(row.to_file_id),
+    })
+  }
+  return edges
+}
+
 /** Every document in one asset (objects table read side). */
 export function selectObjects(db, path, { limit = 500 } = {}) {
   return db

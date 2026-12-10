@@ -29,7 +29,7 @@ dsh-locus-bridge 是一个 **DeepSeek harness 插件**。它能让 DSH 直接扮
 dsh plugin --profile <profile> add github:Kide-Lee/dsh-locus-bridge
 ```
 
-重启 DSH 后，模型会看到 18 个以 `unity_` 开头的工具，外加 5 个 `code_*` C# 分析工具（可用
+重启 DSH 后，模型会看到 23 个以 `unity_` 开头的工具，外加 5 个 `code_*` C# 分析工具（可用
 `DSH_LOCUS_CSHARP=0` 关闭后者）。
 
 ## 工具
@@ -39,21 +39,24 @@ dsh plugin --profile <profile> add github:Kide-Lee/dsh-locus-bridge
 | `unity_status` | 连接检查、编辑器状态（editing/playing/playing_paused）、打开的场景、capabilities、域重载状态、编辑器发行版（Unity / 团结引擎）与响应性；连不上时自动诊断，缺插件时给出安装命令 | `status` / `bridge_capabilities` / `get_reload_state` / `dsh_health` |
 | `unity_execute` | 在 Unity 主线程编译并执行 C# 方法体（`print`/`printJson`/`ctx.Progress`/`ctx.WaitFrame`），逃生口 | `status` → `begin_edit_session` → `execute_code` + 250ms `execute_code_progress` →（取消）`cancel_execute_code` → `end_edit_session` |
 | `unity_run_states` | 用 C# 状态机跨帧驱动 Unity（`start`/`update`/`end`），长观察没有 30 秒空闲看门狗；输出 ≤100k token 内联，100k–1M 落盘 `Library/Locus/RunStates`，更大报错 | `status` → `run_states` |
-| `unity_play_mode` | 切换到 Play/Edit 模式并等待生效 | `status` → `set_editor_status` → 轮询 `status` |
-| `unity_console_log` | 读取 Unity Console（按级别合并去重）；`source: "editorLog"` 时改为读 `Editor.log` 尾部，编辑器连不上也能答 | `unity_get_console_log`（或本地 `Editor.log`） |
+| `unity_set_play_mode` | 切换到 Play/Edit 模式并等待生效（上游同名工具） | `status` → `set_editor_status` → 轮询 `status` |
+| `unity_get_console_log` | 读取 Unity Console（按级别合并去重）；`source: "editorLog"` 时改为读 `Editor.log` 尾部，编辑器连不上也能答（上游同名工具） | `unity_get_console_log`（或本地 `Editor.log`） |
 | `unity_recompile` | 编译 + 域重载 + 跨断线等待收敛；`mode: auto` 先判定能否热补丁，`scripts` 走 `request_script_reload` 快速重载；`editor_status` 必填且须与实况一致；`sync: none/targeted/full` 控制资产导入 | `request_recompile` → 断线 → 重连 → 轮询 `get_compile_result`（或 `request_script_reload`） |
-| `unity_test` | 发现并运行 Unity Test Framework 测试，等待结构化结果（`list` / `run`） | `unity_test_list` / `unity_test_start` → 250ms `unity_test_status` →（取消）`unity_test_cancel` |
+| `unity_test_list` / `unity_test_run` | 发现并运行 Unity Test Framework 测试，等待结构化结果（上游拆成两个工具；`unity_test` 保留为合并实现） | `unity_test_list` / `unity_test_start` → 250ms `unity_test_status` →（取消）`unity_test_cancel` |
 | `unity_asset` | 资产序列化读取；带 revision 守卫的原子编辑（`set` 与数组操作）；undo；reload | `asset_api`（read / apply_batch / disk_reload） |
 | `unity_asset_graph` | 资产引用图与脚本用法：`references` / `dependencies` / `usages`；有工程索引时标 `source: "project"`，否则退回已打开场景并标 `open-scene` | 资产索引 / 生成的 `execute_code`（按 `.meta` 的 GUID 比对序列化字段） |
-| `unity_capture` | 截取 Game / Scene / 编辑器窗口，图像直接随结果返回（`ImageBlock`），一次调用即可看见 | `capture_viewport` + `attachments.saveImage` |
+| `unity_capture_viewport` | 截取 Game / Scene / 编辑器窗口，图像直接随结果返回（`ImageBlock`），一次调用即可看见（上游同名工具） | `capture_viewport` + `attachments.saveImage` |
 | `unity_scene` | 场景对象检索（`search` 按名称、`find` 按组件类型）、属性树读取、原子 `set`、单事务 `batch` 与 `undo` | `search_scene_objects` / `property_tree_read` / 生成的 `execute_code` |
 | `unity_hot_reload` | 判定改过的脚本能否热补丁（只改方法/构造/访问器体）而非编译域重载；可行时用编译服务生成补丁程序集，再由 payload 原生的 `hot_patch_loaded` 真正挂上 detour，`dry_run` 只分类 | 本地分类 + 编译服务 `analyze/hotDiff`、`compile/hotPatch`，应用走 payload 的 `hot_patch_loaded` / `hot_patch_dispose` / `hot_reload_probe` |
-| `unity_asset_search` | 基于 `.meta` 的全工程资产索引：类型、名字、目录、GUID，并报告缺 `.meta` 与重复 GUID；编辑器关着也能答 | 持久化索引 `Library/Locus/asset-index.db`（SQLite，只扫变化文件） |
-| `unity_yaml_read` / `unity_yaml_search` | 直接读写 Unity YAML（`.unity` / `.prefab` / `.asset`），按 scope 与字段收窄，不必打开场景；`source: "live"` 带 object 选择器时改读编辑器内存值（未保存的修改） | 本地解析，或 payload 自带的 `read_yaml` |
+| `unity_asset_search` | 基于 `.meta` 的全工程资产索引：上游 `q` 谓词（`t:`/`n=`/`n^`/`n$`/`n:`/`under:`/`guid:`，空格 AND、`\|` OR）、`range` 分页（`21-40`，单页 ≤200 行）、`fields` 投影；旧 `type/name/under/guid/limit` 仍可用并被翻译到同一查询；编辑器关着也能答 | 持久化索引 `Library/Locus/asset-index.db`（SQLite，只扫变化文件） |
+| `unity_yaml_read` / `unity_yaml_search` | 直接读写 Unity YAML（`.unity` / `.prefab` / `.asset`），按 scope 与字段收窄，不必打开场景；`source: "live"` 带 object 选择器时改读编辑器内存值（未保存的修改）。`unity_yaml_read` 支持上游的 `reader`（auto/default）、`max_array_items`（默认 4，旧名 `max_items` 兼容）与 `hierarchy_fields`（live 时经 `property_tree_read` 取层级注解）；`unity_yaml_search` 接受上游 `path` 作为 `scope` 的别名 | 本地解析，或 payload 自带的 `read_yaml` / `property_tree_read` |
 | `unity_lock` / `unity_release` | 跨会话的协作编辑器锁，带持有者、等待/试拿语义与过期判定 | 锁文件（进程消失即过期） |
+| `unity_ref_search` | 从资产路径查引用图：`references`（谁引用它）/ `dependencies`（它引用谁），可带深度与类型过滤；冷工程先扫一次 | 资产索引 `Library/Locus/asset-index.db`（无 SQLite 时退回磁盘推导） |
+| `unity_code_usages` | 查 C# 脚本/成员在场景、预制体与资产中的序列化引用：挂载点、序列化字段、UnityEvent/AnimationEvent 名称 | 资产索引 + 文本 YAML 解析 |
+| `unity_dialog` | 列出/选择阻塞 Unity 主线程的原生模态弹窗（Windows sidecar，主线程卡死时仍可答）；非 Windows 或缺 .NET 时降级为 `available:false` | `tools/unity-desktop-sidecar`（`list_dialogs` / `click`） |
 | `unity_offline_docs` | 导入 Unity 官方离线文档（中/英，版本按工程解析）并检索、读页，导入过程可看进度、取消、删除；同时提供 `unity-offline-docs` 技能 | 本地文档树 `Library/Locus/unity-docs` |
 
-`unity_execute` 与 `unity_test action:"run"` 还接受宿主注入的 `async` 参数，语义与 Locus 一致：`sync`（默认）等待结果；`async` 立即返回 job id，不发送完成通知，用 `job_output` 读取；`notify` 立即返回，并在完成时自动投递结果。job 由 DSH 的 jobs 管理，`job_kill` 可以取消，生命周期限于当前 Session；后台只让 agent 继续，不绕开 Unity 主线程，也不解除 `unity_execute` 的 30 秒无输出限制和工具自身的 `timeout`。`unity_run_states` 按官方行为保持同步。
+`unity_execute` 与 `unity_test_run` 还接受宿主注入的 `async` 参数，语义与 Locus 一致：`sync`（默认）等待结果；`async` 立即返回 job id，不发送完成通知，用 `job_output` 读取；`notify` 立即返回，并在完成时自动投递结果。job 由 DSH 的 jobs 管理，`job_kill` 可以取消，生命周期限于当前 Session；后台只让 agent 继续，不绕开 Unity 主线程，也不解除 `unity_execute` 的 30 秒无输出限制和工具自身的 `timeout`。`unity_run_states` 按官方行为保持同步。
 
 ### C# 语义分析（可选，独立于 Unity 连接）
 

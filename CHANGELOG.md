@@ -6,6 +6,34 @@
 
 #### 与 Locus 官方对齐
 
+- **工具名对齐上游（BREAKING）**：`unity_play_mode` → `unity_set_play_mode`、`unity_console_log` →
+  `unity_get_console_log`、`unity_capture` → `unity_capture_viewport`；`unity_test` 的发现与运行按上游
+  拆成 `unity_test_list` / `unity_test_run`（`unity_test` 保留为合并实现，旧调用不会断）。
+- **新增三个上游工具**：`unity_ref_search`（资产引用图，`references`/`dependencies` + 深度/类型过滤）、
+  `unity_code_usages`（脚本/成员在场景、预制体与资产中的序列化引用）、`unity_dialog`（Windows sidecar
+  列出并选择阻塞主线程的原生模态弹窗；非 Windows 或缺 .NET 时降级为 `available:false`）。
+- **`unity_yaml_read` / `unity_yaml_search` 补齐上游参数**：`reader`（auto/default，本插件无 Skill 文本读取器，
+  两者等价）、`max_array_items`（默认 4，旧名 `max_items` 保留）、`hierarchy_fields`（live 时经
+  `property_tree_read` 取层级注解；disk 读取只报可序列化字段）；`unity_yaml_search` 接受上游 `path` 作为
+  `scope` 的别名。
+- **对话框 sidecar 增加 `reload_phase`**（上游 state probe T1）：`SuspendThread` + `GetThreadContext` 读主线程
+  RIP，按模块枚举 + dbghelp 符号解析匹配 `MonoManager::*`，映射为
+  unloading/creating_domain/loading_assemblies/finalizing/reloading；找不到 Unity PDB 时如实返回
+  `in_engine` + note。`unity_status` 在 Windows 且 sidecar 可用时用它补 `domain.reloadSubPhase`。
+- **`unity_asset_search` 恢复上游查询模型**：新增 `q` 谓词（`t:`/`n=`/`n^`/`n$`/`n:`/`under:`/`guid:`，
+  空格 AND、`|` OR、引号与反斜杠转义）、`range` 分页（单页 ≤200 行，`0` 只计数）与 `fields` 投影，
+  输出 `total:/showing:` 头与制表符行；旧 `type/name/under/guid/limit` 保留并翻译到同一查询。
+- **`code_find_references` 的空结果指向 `unity_code_usages`**：它现在真的存在，不再只指向 YAML 搜索。
+- **`unity_status` 增加融合语义状态**：`editorPhase` / `reloadPhase` / `editorMode` / `mainThreadState` /
+  `domainPhase` / `canCallUnityApi` / `canModifyAssetsSafely` / `recommendedAction` 等，来自
+  `dsh_health` + `get_reload_state` + `status` 的融合（`src/editor-state.js`），取代原先只有
+  `responsive`/`diagnosis` 的两字段报告。
+- **新增 Unity 类型索引**（`src/unity-type-index.js`）：按上游 `export_type_index` /
+  `export_type_index_fingerprint` 的指纹做增量导出，缓存到 `Library/Locus/TypeIndex/unity-type-index-v2.json`
+  （与上游同名同字段）。
+- **修掉一批与上游不一致的细节**：`request_editor_status` 错误提示里的死名 `locus_play_mode`；
+  `unity_recompile.timeout` 改为 `timeout_seconds` 并保留旧名别名；`unity_hot_reload.paths`、
+  `unity_yaml_read.path` 改为必填；`unity_asset_search` 的 `type` 描述改用索引词表（`animatorController`）。
 - **`code_diagnostics` 补上字符串引用校验**（对应官方 `scan_project_refs`）：标签、层、构建设置里的场景、
   Resources 路径、旧版 Input 轴这些「能编译、运行期才炸」的字符串，现在在诊断之后单列一段；
   file 作用域只看该文件，workspace 作用域与官方一致不做这项检查。
@@ -27,9 +55,34 @@
   文案与官方一致；索引不存在时整段静默，不触发全量扫描。
 - **`code_find_references` 的空结果不再提 `unity_code_usages`**：官方有这个工具、本插件没有，改为指向
   `unity_yaml_search` / `code_diagnostics`。
+- **`unity_recompile` 的收敛状态机逐条对齐上游 `unity_bridge/mod.rs`**：请求前先等已在进行的重载
+  （`wait_for_existing_reload`）；接管（adopt）别人的编译只做一次，等它结束后再请求自己的编译，若仍是
+  `recompile_in_progress` 直接失败而不是再三接管；`native_main_thread_unresponsive` 视为「请求没送达」，
+  等编辑器循环恢复后重发；`not_needed` 后按 `get_reload_state` 连续两次空闲读数结算（最多 120 秒），
+  若 `converged_serial` 前进则把结果升级为 `ok`（等价 `follow_up_compile_converged`）；
+  编译寄存器明确回答「没有开始编译」时直接失败。
+- **重编译的两个预算与上游一致**：总上限恢复为 300 秒（`RECOMPILE_TOTAL_TIMEOUT`，`timeout` 参数可调
+  30–3600 秒），另有 180 秒的主线程无响应预算（`RECOMPILE_UNRESPONSIVE_BUDGET`）——编译、导入、初始化
+  期间继续等，只有主线程连续 3 分钟无响应才失败，失败信息附 `dsh_health` 诊断。
 
 #### 修复
 
+- **`unity_asset undo` 在 Force Binary 项目里不再无法回退**：`apply` 前把原始字节备份到
+  `Library/Locus/AssetUndo/`；当资产被 Unity 按项目设置重写成二进制、字段级 undo 不可用时，
+  按整文件快照恢复并重新导入（文案明确这是整文件恢复，不是字段级逆操作）。
+- **`unity_offline_docs` 导入不再因页面名含 `<` / `>` 等 Windows 非法字符失败**：文件系统名与
+  索引里的路径统一 sanitize，`..` 穿越检查仍在 sanitize 之前执行。
+- **`unity_yaml_search` 报告跳过的文件数**：二进制或不可读文件不再被静默算作 0 匹配，结果附
+  `skipped` 与一句说明。
+- **`unity_code_usages` 在 Force Binary 项目里给出明确提示**：无文本 YAML 引用且
+  `serializationMode: 2` 时，空结果会说明"场景/预制体是二进制，文本扫描看不到挂载点"。
+- **文档与实现对齐**：`unity_run_states` 的上下文成员统一写成 `ctx.` 前缀（`ctx.StateName` /
+  `ctx.TotalFrames` 等）；`unity_scene set` 明确没有顶层 `value`、属性路径用 Inspector 显示名；
+  `unity_asset apply` 的 `property_path` 明确需要 RFC6901 且带根类型（`/MonoBehaviour/m_Name`）。
+- **`unity_dialog` 的 pid 回退**：`dsh_health` 未给出 pid 时改用 `status` 响应的 `processId`，
+  不再要求调用方手填。
+- **`code_diagnostics` 的 workspace 诊断超时从 180 秒放宽到 600 秒**：大项目 warning 级全量诊断
+  在 180 秒时仍可能在分析；超时信息会建议改用 `scope: "file"`。
 - **legacy csproj 不再被误判为未 restore**：没有 Sdk、`BaseIntermediateOutputPath`、`PackageReference`
   或 `packages.config` 的旧式工程本就不会生成 `project.assets.json`，现在不再把它的缺失当成
   `restored: false`，避免每条干净诊断都附带 “run dotnet restore” 的假警告，也不再为它白跑一次 restore。

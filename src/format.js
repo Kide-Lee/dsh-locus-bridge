@@ -15,6 +15,7 @@ export function formatStatus({
   flavor = null,
   version = null,
   health = null,
+  editorState = null,
 }) {
   const lines = []
   if (connected) {
@@ -54,6 +55,18 @@ export function formatStatus({
   // Health only speaks when it has evidence: a broker without the state probe
   // reports nothing rather than an empty "responsive" claim.
   if (health && health.diagnosis) lines.push(`Health: ${health.diagnosis}`)
+  // The fused semantic state mirrors upstream `SemanticState`: which phase the
+  // editor is in and whether Unity API calls are safe right now. `responsive`
+  // above only answers "is the main thread alive".
+  if (editorState) {
+    const parts = [`phase ${editorState.phase}`]
+    if (editorState.reloadPhase) parts.push(`reload ${editorState.reloadPhase}`)
+    if (editorState.domain?.phase) parts.push(`domain ${editorState.domain.phase}`)
+    if (editorState.mainThread?.state) parts.push(`main thread ${editorState.mainThread.state}`)
+    if (editorState.safety?.recommendedAction) parts.push(`action ${editorState.safety.recommendedAction}`)
+    parts.push(`${editorState.source}/${editorState.confidence}`)
+    lines.push(`Editor state: ${parts.join('; ')}`)
+  }
   if (error) lines.push(`Reason: ${error}`)
   // No generic "install the package" hint here: the caller appends the project's
   // actual diagnosis, which names the missing piece instead of listing all three.

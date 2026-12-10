@@ -1148,6 +1148,7 @@ export function searchYamlFiles(projectRoot, { query, scope, limit = 50, matchFi
   const matches = []
   let total = 0
   let liveFiles = 0
+  let skipped = 0
   for (const file of files) {
     let parsed
     const relativePath = projectRelativePath(projectRoot, file)
@@ -1164,7 +1165,10 @@ export function searchYamlFiles(projectRoot, { query, scope, limit = 50, matchFi
         parsed = parseUnityYaml(readFileSync(file, 'utf8'))
       }
     } catch {
-      // A binary or unreadable file inside the scope is skipped, not fatal.
+      // A binary or unreadable file inside the scope is skipped, not fatal —
+      // but it is counted, because "0 matches" over files that were never
+      // readable is a different answer from "0 matches" over parsed YAML.
+      skipped += 1
       continue
     }
     for (const document of parsed.documents) {
@@ -1198,6 +1202,11 @@ export function searchYamlFiles(projectRoot, { query, scope, limit = 50, matchFi
   for (const match of matches) lines.push(`- ${match.path}:${match.line} ${match.pointer} = ${match.value}`)
   if (total > matches.length) lines.push(`… showing ${matches.length} of ${total}`)
   if (liveFiles > 0) lines.push(`(${liveFiles} file(s) read from the live Editor, not from disk)`)
+  if (skipped > 0) {
+    lines.push(
+      `(${skipped} file(s) were not Unity text YAML — binary-serialized or unreadable — so they could not be searched)`,
+    )
+  }
   if (total === 0) lines.push('<no matches>')
   return {
     text: lines.join('\n'),
@@ -1208,6 +1217,7 @@ export function searchYamlFiles(projectRoot, { query, scope, limit = 50, matchFi
     // number under the name the rest of this module already used.
     scanned: files.length,
     files: files.length,
+    skipped,
     liveFiles,
     truncated: total > matches.length,
   }

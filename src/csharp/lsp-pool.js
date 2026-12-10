@@ -524,7 +524,8 @@ export async function queryWithReadyRetry(
       if (Date.now() >= deadline) {
         throw new CsharpWorkspaceError(
           `the C# language server is still analyzing the project after ${Math.round(timeoutMs / 1000)}s; ` +
-            'retry once it settles (a large project loads once per session)',
+            'retry once it settles (a large project loads once per session), or use scope "file" for a single-file ' +
+            'diagnostic',
           { code: 'analysis_not_ready' },
         )
       }

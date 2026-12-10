@@ -168,11 +168,11 @@ test('list formatting reports truncation and the matched count', () => {
   assert.match(text, /- A\.B \[T\]/)
 })
 
-// ── unity_capture ───────────────────────────────────────────────────────────
+// ── unity_capture_viewport ───────────────────────────────────────────────────────────
 
-test('unity_capture returns the PNG path and the text summary', async () => {
+test('unity_capture_viewport returns the PNG path and the text summary', async () => {
   await withEditor(async () => {
-    const result = await tools.unity_capture.execute(
+    const result = await tools.unity_capture_viewport.execute(
       { request_editor_status: 'editing', target: 'game' },
       ctx(),
     )
@@ -190,7 +190,7 @@ test('capture renders the image block itself, so no second read is needed', () =
     width: 4,
     height: 2,
   }
-  const definition = tools.unity_capture
+  const definition = tools.unity_capture_viewport
   const withImage = definition.output.render({}, { text: 'summary', image })
   assert.equal(withImage.length, 2)
   assert.deepEqual(withImage[0], { type: 'text', text: 'summary' })
@@ -598,16 +598,18 @@ test('every declared output property is allowed by its own schema', () => {
     },
     unity_execute: { output: '', cancelled: false, maxMainThreadBlockedMs: 0 },
     unity_run_states: { text: '' },
-    unity_play_mode: { text: '', status: '' },
-    unity_console_log: { text: '' },
+    unity_set_play_mode: { text: '', status: '' },
+    unity_get_console_log: { text: '' },
     unity_recompile: { text: '', status: '', operationId: '', elapsedMs: 0 },
     unity_test: { text: '', status: '', total: 0, passed: 0, failed: 0, skipped: 0 },
+    unity_test_list: { text: '', status: '', total: 0, passed: 0, failed: 0, skipped: 0 },
+    unity_test_run: { text: '', status: '', total: 0, passed: 0, failed: 0, skipped: 0 },
     // read → snapshot, apply → undo
     unity_asset: { text: '', revision: '', snapshot: {}, undo: {} },
     // `source` says whether the answer came from the open scene or the on-disk index
     unity_asset_graph: { text: '', guid: '', source: '' },
     // image is present only when the attachment store accepted the capture
-    unity_capture: { text: '', path: '', image: {} },
+    unity_capture_viewport: { text: '', path: '', image: {} },
     // batch → undo
     unity_scene: { text: '', undo: { kind: 'scene-batch', writes: [] } },
     unity_hot_reload: { text: '', hot: [], needCompile: [], failed: [], supported: true, patches: [] },
@@ -616,6 +618,18 @@ test('every declared output property is allowed by its own schema', () => {
     unity_yaml_search: { text: '', matches: [], scanned: 0 },
     unity_lock: { text: '', action: '', held: false, acquired: false, holder: '', path: '' },
     unity_release: { text: '', released: true, holder: '' },
+    unity_ref_search: { text: '' },
+    unity_code_usages: { text: '' },
+    unity_dialog: {
+      text: '',
+      available: true,
+      reason: '',
+      pid: 0,
+      dialogs: [],
+      clicked: false,
+      status: '',
+      message: '',
+    },
     unity_offline_docs: { text: '', action: '', imported: false, state: '', version: '', results: [] },
   }
   for (const definition of toolDefinitions) {

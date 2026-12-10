@@ -311,8 +311,58 @@ async function readEntry(buffer, entry) {
  * 正文打分，不依赖目录层级，而平铺能让 zip 里的名字与磁盘上的路径一一对应，
  * 排查时肉眼可对。
  */
-export function classifyDocEntry(rawName) {
-  if (typeof rawName !== 'string') return null
+/**
+ * Characters Windows refuses in a path segment. Unity's docs contain pages such
+ * as `Unity.Collections.NativeSlice_1-operator_NativeArray<T>.html`, and a
+ * literal `<` makes `writeFileSync` fail with ENOENT on Windows — after the
+ * download has already run. Sanitizing here keeps the zip name (used by the
+ * index) and the on-disk name identical.
+ */
+const ILLEGAL_SEGMENT_CHARS = /[<>:"|?*\u0000-\u001f]/g
+
+/** Windows device names a file may not be called (upstream checks the same list). */
+const RESERVED_SEGMENTS = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+])
+
+function sanitizeDocSegment(segment) {
+  let cleaned = segment.replace(ILLEGAL_SEGMENT_CHARS, '_').replace(/[. ]+$/, '')
+  if (cleaned === '') cleaned = '_'
+  const base = cleaned.split('.')[0].trimEnd().toUpperCase()
+  if (RESERVED_SEGMENTS.has(base)) cleaned = `_${cleaned}`
+  return cleaned
+}
+
+/**
+ * Keep two archive entries from collapsing onto one file.
+ *
+ * After sanitizing, `A<T>.html` and `A_T_.html` name the same file. Upstream
+ * disambiguates with a numeric suffix; the index must record the same final
+ * path or search/read would resolve to a different file than the one written.
+ */
+function disambiguateTarget(target, used) {
+  if (!used.has(target)) {
+    used.add(target)
+    return target
+  }
+  const dot = target.lastIndexOf('.')
+  const base = dot === -1 ? target : target.slice(0, dot)
+  const extension = dot === -1 ? '' : target.slice(dot)
+  for (let index = 2; index < 1000; index += 1) {
+    const candidate = `${base}-${index}${extension}`
+    if (!used.has(candidate)) {
+      used.add(candidate)
+      return candidate
+    }
+  }
+  const fallback = `${base}-${used.size}${extension}`
+  used.add(fallback)
+  return fallback
+}
+
+export function classifyDocEntry(rawName) {  if (typeof rawName !== 'string') return null
   let name = rawName.replace(/\\/g, '/').replace(/^\/+/, '')
   // 真实包是扁平的；上游夹具里多一层 `Documentation/<En|Zh-cn>/`，有就剥掉。
   const prefixed = /^Documentation\/[^/]+\/(.+)$/i.exec(name)
@@ -328,8 +378,13 @@ export function classifyDocEntry(rawName) {
   else if (lower.startsWith('scriptreference/')) target = `script-reference/${name.slice('scriptreference/'.length)}`
   else return null
   target = target.replace(DOC_EXTENSION, '.md')
-  // 再兜一次底：即使上面的规则被奇怪的包内路径绕过，`..` 也不能出现在结果里。
+  // The traversal check runs on the ORIGINAL segments: sanitizing turns `..`
+  // into `_` and would otherwise let an escaping entry through as a page.
   if (target.split('/').some((part) => part === '.' || part === '..' || part === '')) return null
+  // Keep the index and the extracted file name identical: the index is what
+  // search/read resolve through, so sanitizing only at write time would break
+  // the lookup for exactly these pages.
+  target = target.split('/').map(sanitizeDocSegment).join('/')
   return target
 }
 
@@ -566,6 +621,7 @@ export async function importDocs(projectRoot, { locale, version, signal, fetchIm
       return { state: 'network_error', version: docsVersion, locale: resolvedLocale, reason: `archive is not a readable zip: ${messageOf(error)}` }
     }
     const pages = []
+    const usedTargets = new Set()
     let files = 0
     let skipped = 0
     let visited = 0
@@ -581,8 +637,9 @@ export async function importDocs(projectRoot, { locale, version, signal, fetchIm
       if (visited % reportEvery === 0) {
         tick({ phase: 'converting', version: docsVersion, locale: resolvedLocale, converted: files, total: entries.length, downloaded: archive.length })
       }
-      const target = classifyDocEntry(entry.name)
+      let target = classifyDocEntry(entry.name)
       if (!target) continue
+      target = disambiguateTarget(target, usedTargets)
       let html
       try {
         html = (await readEntry(archive, entry)).toString('utf8')

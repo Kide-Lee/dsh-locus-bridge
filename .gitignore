@@ -74,3 +74,8 @@ dist/
 # .NET build output for the DSH-side compile server (build:compiler).
 tools/dsh-finish/Compiler/bin/
 tools/dsh-finish/Compiler/obj/
+
+# .NET build output for the Windows-native dialog sidecar (build:desktop-sidecar).
+tools/unity-desktop-sidecar/bin/
+tools/unity-desktop-sidecar/obj/
+

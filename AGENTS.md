@@ -9,8 +9,8 @@
 - `src/model-viewer/` 是浏览器 three.js 模型查看器的源码，构建成独立的
   `lib/model-viewer.js`（`npm run build:viewer`）；它由侧栏按需懒加载，不进主客户端包。
   `three`/`esbuild` 是 devDependencies，`lib/client.js` 与 `lib/model-viewer.js` 都是生成物。
-- `src/tools.js` 存放 18 个 `unity_*` 工具定义（`code_*` 5 个在 `src/csharp/tools.js` 里定义、
-  由 `src/index.js` 注册，合计 23 个；改工具数量时四处都要一起改：`src/tools.js`、`src/index.js`、
+- `src/tools.js` 存放 23 个 `unity_*` 工具定义（`code_*` 5 个在 `src/csharp/tools.js` 里定义、
+  由 `src/index.js` 注册，合计 28 个；改工具数量时四处都要一起改：`src/tools.js`、`src/index.js`、
   `docs/marketplace/` 的 yml 与 README 条目描述，以及 `README.md`/`README.en.md` 的工具表）；
   `src/args.js` 负责工程解析，由 `test/args.test.js` 覆盖。
 - 工具的 `parameters`/`output.schema` 走 `src/schema.js` 的受限 DSL：`type` 只接受单一标量、
@@ -21,7 +21,10 @@
   热补丁应用走 `hot_patch_loaded` / `hot_patch_dispose` / `hot_reload_probe`（分类在插件进程
   `src/hotreload-classify.js`，账本在 `src/hotreload.js`）；实时值走 `read_yaml`；prefab 覆盖读
   磁盘 YAML 的 `m_Modifications`（即官方 `unity_yaml_read` 的 `detail: "prefab_overrides"` 语义）；
-  编辑器阶段不进 payload 能看见的接口，因此**不提供**，`unity_status` 只有 `responsive`/`diagnosis`。
+  编辑器语义相位由 broker 的 `dsh_health` 与 payload 的 `get_reload_state` 在 `src/editor-state.js`
+  融合（`unity_status` 的 `editorPhase` / `mainThreadState` 等）；reload 子相位
+  （unloading/loading_assemblies）由 Windows sidecar 的 `reload_phase`（主线程 RIP + PDB 符号）提供，
+  拿不到 PDB 时如实报 `in_engine`/unknown，不要编。
 - **插件整体声明它对应的 payload 版本**，写在根 `package.json` 的 `locus` 块：`locus.version`
   是来源的上游 Locus release，`locus.payload`（`package` + `version`）是其中 `com.farlocus.locus`
   的包版本。`src/setup.js` 的 `payloadDeclaration()` / `payloadContract()` 用这份声明对照插件自带

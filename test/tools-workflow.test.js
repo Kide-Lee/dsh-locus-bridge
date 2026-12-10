@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -113,18 +113,26 @@ test('unity_recompile waits across a dropped connection and converges', async ()
 })
 
 function adoptingBroker(requests) {
-  // An in-flight compile already owns the result register.
+  // Another client's compile owns the register on the first request. Once it
+  // finishes, our own re-request is accepted — upstream 0.9.2 then compiles
+  // again so the loaded assemblies reflect the CURRENT sources.
+  let compileRequests = 0
   return (request, _helpers, socket) => {
     requests.push(request)
     if (request.type === 'request_recompile') {
-      socket.write(
-        JSON.stringify({
-          type: 'response',
-          reply_to: request.id,
-          ok: false,
-          error: 'recompile_in_progress; operation_id=op-existing; Unity 重编译请求正在进行中。',
-        }) + '\n',
-      )
+      compileRequests += 1
+      if (compileRequests === 1) {
+        socket.write(
+          JSON.stringify({
+            type: 'response',
+            reply_to: request.id,
+            ok: false,
+            error: 'recompile_in_progress; operation_id=op-existing; Unity 重编译请求正在进行中。',
+          }) + '\n',
+        )
+      } else {
+        socket.write(JSON.stringify({ type: 'response', reply_to: request.id, ok: true, message: 'recompile_started' }) + '\n')
+      }
       return true
     }
     if (request.type === 'get_compile_result') {
@@ -135,18 +143,174 @@ function adoptingBroker(requests) {
   }
 }
 
-test('unity_recompile adopts an in-flight compile and polls its operation id', async () => {
+test('unity_recompile adopts an in-flight compile and then compiles its own sources', async () => {
   const requests = []
   await withEditor(
     async () => {
       const result = await tools.unity_recompile.execute({ editor_status: 'editing' }, ctx())
       assert.equal(result.status, 'ok')
-      assert.match(result.text, /Adopted an in-flight compile \(operation op-existing\)/)
+      assert.match(
+        result.text,
+        /Adopted an in-flight compile \(operation op-existing\) and requested this compile afterwards\./,
+      )
+      const compileRequests = requests.filter((item) => item.type === 'request_recompile')
+      assert.equal(compileRequests.length, 2, 'adopting is followed by a re-request')
+      const ours = JSON.parse(compileRequests[1].message).operationId
+      assert.notEqual(ours, 'op-existing')
       const polls = requests.filter((item) => item.type === 'get_compile_result')
-      assert.equal(polls.at(-1).message, 'op-existing')
+      assert.equal(polls.at(-1).message, ours, 'the final result belongs to our own compile')
     },
     { onMessage: adoptingBroker(requests) },
   )
+})
+
+test('unity_recompile waits out the compile Unity starts right after a not_needed verdict', async () => {
+  const requests = []
+  let reloadReads = 0
+  await withEditor(
+    async () => {
+      const result = await tools.unity_recompile.execute({ editor_status: 'editing' }, ctx())
+      assert.equal(result.status, 'not_needed')
+      assert.match(result.text, /no assemblies needed rebuilding/)
+    },
+    {
+      onMessage: (request, _helpers, socket) => {
+        requests.push(request)
+        const respond = (body) =>
+          socket.write(JSON.stringify({ type: 'response', reply_to: request.id, ...body }) + '\n')
+        if (request.type === 'request_recompile') {
+          respond({ ok: true, message: 'recompile_started' })
+          return true
+        }
+        if (request.type === 'get_compile_result') {
+          respond({ ok: true, message: 'not_needed' })
+          return true
+        }
+        if (request.type === 'get_reload_state') {
+          reloadReads += 1
+          // Reads 1-2 are the pre-request probes; 3-4 are the trailing compile
+          // Unity queued behind the no-op verdict; from 5 on it is idle again.
+          const busy = reloadReads === 3 || reloadReads === 4
+          respond({
+            ok: true,
+            message: JSON.stringify({
+              session_id: 'session',
+              domain_generation: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              converged_serial: 1,
+              is_compiling: busy,
+              is_updating: false,
+            }),
+          })
+          return true
+        }
+        return undefined
+      },
+    },
+  )
+  assert.ok(reloadReads >= 5, 'settled only after two consecutive idle reads')
+})
+
+test('a follow-up compile after not_needed is reported as compiled', async () => {
+  const requests = []
+  let reloadReads = 0
+  await withEditor(
+    async () => {
+      const result = await tools.unity_recompile.execute({ editor_status: 'editing' }, ctx())
+      // Upstream `follow_up_compile_converged`: the no-op verdict is upgraded
+      // when the convergence serial advanced, because assemblies were rebuilt.
+      assert.equal(result.status, 'ok')
+      assert.match(result.text, /follow-up compile rebuilt and loaded the assemblies/)
+    },
+    {
+      onMessage: (request, _helpers, socket) => {
+        requests.push(request)
+        const respond = (body) =>
+          socket.write(JSON.stringify({ type: 'response', reply_to: request.id, ...body }) + '\n')
+        if (request.type === 'request_recompile') {
+          respond({ ok: true, message: 'recompile_started' })
+          return true
+        }
+        if (request.type === 'get_compile_result') {
+          respond({ ok: true, message: 'not_needed' })
+          return true
+        }
+        if (request.type === 'get_reload_state') {
+          reloadReads += 1
+          // Baseline reads see serial 1; the follow-up compile advances it to 2.
+          respond({
+            ok: true,
+            message: JSON.stringify({
+              session_id: 'session',
+              domain_generation: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              converged_serial: reloadReads <= 2 ? 1 : 2,
+              is_compiling: false,
+              is_updating: false,
+            }),
+          })
+          return true
+        }
+        return undefined
+      },
+    },
+  )
+  assert.ok(reloadReads >= 4, 'settled with the advanced convergence serial')
+})
+
+test('a second recompile_in_progress after adopting is a failure, not a third adoption', async () => {
+  const { recompile } = await import('../src/recompile.js')
+  await withEditor(
+    async () => {
+      await assert.rejects(
+        recompile({ projectRoot: PROJECT }, { convergeTimeoutMs: 20_000 }),
+        /still reports another recompile in progress/,
+      )
+    },
+    {
+      onMessage: (request, _helpers, socket) => {
+        const respond = (body) =>
+          socket.write(JSON.stringify({ type: 'response', reply_to: request.id, ...body }) + '\n')
+        if (request.type === 'request_recompile') {
+          respond({
+            ok: false,
+            error: 'recompile_in_progress; operation_id=op-a; Unity 重编译请求正在进行中。',
+          })
+          return true
+        }
+        if (request.type === 'get_compile_result') {
+          respond({ ok: true, message: 'ok' })
+          return true
+        }
+        return undefined
+      },
+    },
+  )
+})
+
+test('a "Unity did not start compiling" answer fails immediately instead of polling to the ceiling', async () => {
+  const started = Date.now()
+  await withEditor(
+    async () => {
+      const result = await tools.unity_recompile.execute({ editor_status: 'editing' }, ctx())
+      assert.equal(result.status, 'error')
+      assert.match(result.text, /没有开始编译/)
+    },
+    {
+      onMessage: (request, _helpers, socket) => {
+        const respond = (body) =>
+          socket.write(JSON.stringify({ type: 'response', reply_to: request.id, ...body }) + '\n')
+        if (request.type === 'request_recompile') {
+          respond({ ok: true, message: 'recompile_started' })
+          return true
+        }
+        if (request.type === 'get_compile_result') {
+          respond({ ok: false, error: 'Unity 没有开始编译。未找到活动重编译请求。' })
+          return true
+        }
+        return undefined
+      },
+    },
+  )
+  assert.ok(Date.now() - started < 5_000, 'a definite failure must not wait for the ceiling')
 })
 
 test('unity_recompile surfaces compile errors as diagnostics', async () => {
@@ -328,6 +492,82 @@ test('unity_asset apply refuses a changed revision before sending', async () => 
     },
   )
   assert.ok(sent.every((body) => body.action === 'read'), 'no apply was sent')
+})
+
+test('unity_asset undo falls back to the pre-apply file when Unity rewrote the asset as binary', async () => {
+  const assetPath = 'Assets/Config/Fog.asset'
+  mkdirSync(join(PROJECT, 'Assets/Config'), { recursive: true })
+  writeFileSync(join(PROJECT, assetPath), '%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Name: Fog\n', 'utf8')
+  const snapshot = {
+    revision: 'live:rev-1',
+    path: assetPath,
+    objects: [],
+    fields: [{ property_path: 'm_Name', kind: 'string', value: 'Fog' }],
+  }
+  let reads = 0
+  let reloads = 0
+  let applied = false
+  await withEditor(
+    async () => {
+      const apply = await tools.unity_asset.execute(
+        {
+          action: 'apply',
+          request_editor_status: 'editing',
+          snapshot,
+          edits: [{ operation: { op: 'set', object_id: '1', property_path: 'm_Name', value: 'Fog2' } }],
+        },
+        ctx(),
+      )
+      const token = JSON.parse(/Undo token .*: (\{.*\})/.exec(apply.text)[1])
+      assert.equal(token.backups?.length, 1, 'apply recorded a pre-apply backup')
+      // A Force Binary project rewrites the asset right after the apply.
+      writeFileSync(join(PROJECT, assetPath), Buffer.from([0x01, 0x02, 0x03]))
+      const undo = await tools.unity_asset.execute(
+        { action: 'undo', undo: token, request_editor_status: 'editing' },
+        ctx(),
+      )
+      assert.match(undo.text, /Restored 1 file\(s\)/)
+      assert.match(readFileSync(join(PROJECT, assetPath), 'utf8'), /m_Name: Fog/)
+      assert.ok(reloads >= 1, 'the restored file was re-imported')
+    },
+    {
+      onMessage: (request, _helpers, socket) => {
+        if (request.type !== 'asset_api') return undefined
+        const body = JSON.parse(request.message)
+        const respond = (payload) =>
+          socket.write(
+            JSON.stringify({ type: 'response', reply_to: request.id, ok: true, message: JSON.stringify(payload) }) + '\n',
+          )
+        if (body.action === 'read') {
+          reads += 1
+          if (!applied) {
+            respond(snapshot)
+            return true
+          }
+          socket.write(
+            JSON.stringify({
+              type: 'response',
+              reply_to: request.id,
+              ok: false,
+              error: 'unsupported_capability: asset is not Unity text YAML',
+            }) + '\n',
+          )
+          return true
+        }
+        if (body.action === 'apply_batch') {
+          applied = true
+          respond({ applied: true, persisted: true, transaction_id: 'tx-1' })
+          return true
+        }
+        if (body.action === 'disk_reload') {
+          reloads += 1
+          respond({ imported: body.paths ?? [], reloaded_scenes: [], stale: [] })
+          return true
+        }
+        return undefined
+      },
+    },
+  )
 })
 
 test('unity_asset undo inverts the recorded operations', async () => {
@@ -683,6 +923,36 @@ test('a recompile start-ack timeout reconciles the persisted state instead of fa
       },
     },
   )
+})
+
+test('a reload that never answers counts as no progress, not as a busy editor', async () => {
+  // Upstream 0.9.2: a busy editor is waited out, but "three minutes without a
+  // response" must still fail. `managed_reloading` is not an answer about the
+  // compile, so it must not refresh the progress clock.
+  const { recompile } = await import('../src/recompile.js')
+  const started = Date.now()
+  await withEditor(
+    async () => {
+      await assert.rejects(
+        recompile(
+          { projectRoot: PROJECT },
+          { startTimeoutMs: 300, progressTimeoutMs: 400, convergeTimeoutMs: 10_000 },
+        ),
+        /did not converge/,
+      )
+    },
+    {
+      onMessage: (request, _helpers, socket) => {
+        if (request.type === 'request_recompile') return true // never answered: start ack times out
+        if (request.type === 'get_compile_result') {
+          socket.write(JSON.stringify({ type: 'response', reply_to: request.id, ok: false, error: 'managed_reloading' }) + '\n')
+          return true
+        }
+        return undefined
+      },
+    },
+  )
+  assert.ok(Date.now() - started < 10_000, 'gave up on the silent editor instead of waiting for the ceiling')
 })
 
 test('the converge loop honours its budget even when reconnects keep failing', async () => {

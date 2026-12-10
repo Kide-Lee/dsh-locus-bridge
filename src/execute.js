@@ -77,7 +77,7 @@ export function assertRequestedStatus(requested, actual) {
   if (actual !== requested) {
     throw new Error(
       `Unity Editor status is "${actual}". ` +
-        `This call requires "${requested}"; use locus_play_mode to change the editor state first.`,
+        `This call requires "${requested}"; use unity_set_play_mode to change the editor state first.`,
     )
   }
 }

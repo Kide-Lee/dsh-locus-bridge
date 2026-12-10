@@ -26,6 +26,8 @@
     "tools/dsh-finish/Compiler/*.cs",
     "tools/dsh-finish/Compiler/*.csproj",
     "tools/dsh-finish/Compiler/Shared/*.cs",
+    "tools/unity-desktop-sidecar/*.cs",
+    "tools/unity-desktop-sidecar/*.csproj",
     "native/locus_unix_native/Cargo.toml",
     "native/locus_unix_native/Cargo.lock",
     "native/locus_unix_native/src",
@@ -83,6 +85,7 @@
     "check:client": "node scripts/build-client.mjs --check",
     "build:viewer": "node scripts/build-model-viewer.mjs",
     "build:compiler": "node scripts/build-compiler.mjs",
+    "build:desktop-sidecar": "node scripts/build-desktop-sidecar.mjs",
     "check:viewer": "node scripts/build-model-viewer.mjs --check",
     "test:live:sidebar": "node scripts/live-sidebar.mjs",
     "test:live:render": "node scripts/live-render.mjs"

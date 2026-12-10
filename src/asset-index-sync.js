@@ -19,9 +19,11 @@ import {
   openIndex,
   readKnownFiles,
   selectAssets,
+  selectIncomingEdges,
   selectManagedRefsByClassKeys,
   selectManagedRefTypeSummaries,
   selectObjects,
+  selectOutgoingEdges,
   selectReferences,
   setMeta,
   statFile,
@@ -453,6 +455,35 @@ export function lookupObjects(projectRoot, path, { limit = 500, openIndexImpl = 
   if (opened.db === null) return { available: false, unavailable: opened.unavailable, objects: [] }
   try {
     return { available: true, unavailable: null, objects: selectObjects(opened.db, path, { limit }) }
+  } finally {
+    closeIndex(opened.db)
+  }
+}
+
+/**
+ * Edges into `guids` — "what references this asset", with the source identity
+ * a transitive walk needs.
+ *
+ * `lookupReferences` answers the same question without the source GUID and
+ * without the document description; this variant is what a depth-N walk and the
+ * grouped `unity_ref_search` report are built from.
+ */
+export function lookupIncomingEdges(projectRoot, guids, { limit = 2000, openIndexImpl = openIndex } = {}) {
+  const opened = openIndexImpl(projectRoot, { create: false, readonly: true })
+  if (opened.db === null) return { available: false, unavailable: opened.unavailable, edges: [] }
+  try {
+    return { available: true, unavailable: null, edges: selectIncomingEdges(opened.db, guids, { limit }) }
+  } finally {
+    closeIndex(opened.db)
+  }
+}
+
+/** Edges out of `paths` — "what does this asset point at" (the mirror side). */
+export function lookupOutgoingEdges(projectRoot, paths, { limit = 2000, openIndexImpl = openIndex } = {}) {
+  const opened = openIndexImpl(projectRoot, { create: false, readonly: true })
+  if (opened.db === null) return { available: false, unavailable: opened.unavailable, edges: [] }
+  try {
+    return { available: true, unavailable: null, edges: selectOutgoingEdges(opened.db, paths, { limit }) }
   } finally {
     closeIndex(opened.db)
   }
