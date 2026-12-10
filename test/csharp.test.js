@@ -457,12 +457,12 @@ test('formatDefinition distinguishes source from a compiled assembly', () => {
   assert.match(missing, /No definition found/)
 })
 
-test('formatReferences points at the serialized YAML tools when empty', () => {
-  // The desktop client's `unity_code_usages` does not exist in this plugin, so
-  // the suggestion has to name tools that do.
+test('formatReferences points at the serialized-usage and YAML tools when empty', () => {
+  // `unity_code_usages` now exists here, so the suggestion names it for attach
+  // points and serialized members, and the YAML tools for the raw asset side.
   const text = formatReferences('Foo', { file: 'Assets/A.cs', anchor: null, locations: [] }, { includeDeclaration: false })
+  assert.match(text, /unity_code_usages/)
   assert.match(text, /unity_yaml_search/)
-  assert.doesNotMatch(text, /unity_code_usages/)
 })
 
 test('formatDiagnostics filters by severity and summarises counts', () => {

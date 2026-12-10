@@ -584,9 +584,12 @@ test('ensureDesktopSidecar resolves the assembly path under tools/unity-desktop-
 test('resolveDotnetProgram returns null when neither PATH nor DOTNET_ROOT has dotnet', () => {
   configureDesktopSidecar({ exists: () => false })
   assert.equal(resolveDotnetProgram({ env: { PATH: 'C:\\nowhere' } }), null)
+})
 
+// A `C:\tools` PATH is one entry only under Windows PATH/`dotnet.exe` semantics.
+test('resolveDotnetProgram finds dotnet.exe on a Windows PATH', { skip: process.platform !== 'win32' }, () => {
   configureDesktopSidecar({ exists: (path) => path.includes('dotnet.exe') })
-  assert.equal(resolveDotnetProgram({ env: { PATH: 'C:\\tools' } }), 'C:\\tools\\dotnet.exe'.replaceAll('/', '\\'))
+  assert.equal(resolveDotnetProgram({ env: { PATH: 'C:\\tools' } }), 'C:\\tools\\dotnet.exe')
 })
 
 test('every unavailable code is declared, and the documented ones are used', () => {
