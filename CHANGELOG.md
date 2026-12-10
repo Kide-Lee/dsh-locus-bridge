@@ -53,8 +53,6 @@
   源文件扫描 C# 声明、按 asmdef / asmref 判定 assembly、认 `[MovedFrom]`。改类名没加 `[MovedFrom]`、
   类型挪到别的 assembly 这类只在运行期炸的引用会报成 `no such type in code` / `now compiles into …`，
   文案与官方一致；索引不存在时整段静默，不触发全量扫描。
-- **`code_find_references` 的空结果不再提 `unity_code_usages`**：官方有这个工具、本插件没有，改为指向
-  `unity_yaml_search` / `code_diagnostics`。
 - **`unity_recompile` 的收敛状态机逐条对齐上游 `unity_bridge/mod.rs`**：请求前先等已在进行的重载
   （`wait_for_existing_reload`）；接管（adopt）别人的编译只做一次，等它结束后再请求自己的编译，若仍是
   `recompile_in_progress` 直接失败而不是再三接管；`native_main_thread_unresponsive` 视为「请求没送达」，
@@ -67,6 +65,10 @@
 
 #### 修复
 
+- **常驻编译服务不再吊住宿主进程**：`dotnet` 子进程连同它的三个管道会占住 Node 的事件循环，池里
+  留着一个空闲的编译服务就足以让 `node --test` 或一次性 CLI 调用退不出去（表现为跑完最后一个用例
+  后卡满超时，再报 `Promise resolution is still pending`）。现在空闲时 `unref()`、有请求在途时
+  `ref()`，退出时统一杀掉子进程，不留孤儿 `dotnet`。
 - **`unity_asset undo` 在 Force Binary 项目里不再无法回退**：`apply` 前把原始字节备份到
   `Library/Locus/AssetUndo/`；当资产被 Unity 按项目设置重写成二进制、字段级 undo 不可用时，
   按整文件快照恢复并重新导入（文案明确这是整文件恢复，不是字段级逆操作）。

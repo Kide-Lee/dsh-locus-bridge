@@ -104,6 +104,36 @@ let reaper = null
 let reaperClearer = null
 /** 注入的依赖（测试用）：`spawn`、`runBuild`、`resolveDotnetProgram` 等。 */
 let dependencies = null
+/**
+ * 还活着的编译服务子进程。
+ *
+ * 池里的进程是常驻服务：它活着不等于宿主还要干活。但 `spawn` 出来的子进程连同它的
+ * 三个管道都会占住 Node 的事件循环，宿主因此永远退不出去（`node --test` 跑完一个
+ * 用例后吊死在一个真的编译服务上就是这么来的）。所以：有请求在途时 `ref()`，空闲时
+ * `unref()`，退出时统一杀掉——不留下孤儿 `dotnet` 进程。
+ */
+const liveChildren = new Set()
+let exitHookInstalled = false
+
+function trackChild(child) {
+  liveChildren.add(child)
+  if (exitHookInstalled) return
+  exitHookInstalled = true
+  process.once('exit', () => {
+    for (const child of liveChildren) {
+      try {
+        child.kill()
+      } catch {
+        // 已经退出
+      }
+    }
+    liveChildren.clear()
+  })
+}
+
+function untrackChild(child) {
+  liveChildren.delete(child)
+}
 
 /**
  * 覆盖进程相关依赖。
@@ -855,9 +885,11 @@ export class SidecarConnection {
     })
     this.#child = child
     this.#pid = child.pid ?? null
+    trackChild(child)
 
     child.on('error', (error) => this.#fail(new SidecarError(`compile sidecar failed to start: ${error.message}`, { code: 'spawn_failed' })))
     child.on('exit', (code, signal) => {
+      untrackChild(child)
       this.#fail(
         new SidecarError(
           `compile sidecar exited (${signal ? `signal ${signal}` : `code ${code}`})` +
@@ -899,18 +931,42 @@ export class SidecarConnection {
     return new Promise((resolvePromise, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id)
+        this.#releaseIfIdle()
         reject(new SidecarError(`the compile sidecar did not answer ${method} within ${Math.round(timeoutMs / 1000)}s`, { code: 'timeout' }))
       }, timeoutMs)
       timer.unref?.()
       this.#pending.set(id, { resolve: resolvePromise, reject, timer, method })
+      // 有答复在等：这一刻必须占住事件循环，否则宿主可能先退出。
+      this.#setRef(true)
       try {
         this.#child.stdin.write(encodeLspMessage({ jsonrpc: '2.0', id, method, params }))
       } catch (error) {
         clearTimeout(timer)
         this.#pending.delete(id)
+        this.#releaseIfIdle()
         reject(new SidecarError(`failed to write to the compile sidecar: ${error.message}`, { code: 'write_failed' }))
       }
     })
+  }
+
+  /**
+   * 只在有请求在途时占住事件循环。
+   *
+   * 常驻服务空闲时不该阻止宿主进程退出（`node --test`、一次性 CLI 调用）；但有请求
+   * 在等答复时必须 `ref()` 回来，否则宿主可能在拿到结果之前就走了。
+   */
+  #setRef(ref) {
+    const child = this.#child
+    if (!child) return
+    for (const handle of [child, child.stdin, child.stdout, child.stderr]) {
+      const method = ref ? handle?.ref : handle?.unref
+      if (typeof method === 'function') method.call(handle)
+    }
+  }
+
+  /** 没有在途请求了：把事件循环还给宿主。 */
+  #releaseIfIdle() {
+    if (this.#pending.size === 0) this.#setRef(false)
   }
 
   #onData(chunk) {
@@ -935,6 +991,7 @@ export class SidecarConnection {
     if (!pending) return
     this.#pending.delete(Number(id))
     clearTimeout(pending.timer)
+    this.#releaseIfIdle()
 
     if (message.error) {
       pending.reject(
@@ -956,12 +1013,15 @@ export class SidecarConnection {
       this.#pending.delete(id)
       pending.reject(error)
     }
+    this.#setRef(false)
   }
 
   /** 关掉进程：先发 `shutdown` 让它自己退，再等一会儿，最后强杀。 */
   async close() {
     if (!this.#child) return
     const child = this.#child
+    // 收尾要等进程真的退出：这时不能让宿主先走。
+    this.#setRef(true)
     if (this.connected) {
       try {
         await this.request('shutdown', {}, { timeoutMs: 3_000 })
@@ -970,6 +1030,8 @@ export class SidecarConnection {
       }
     }
     this.#fail(new SidecarError('the compile sidecar was closed.', { code: 'closed' }))
+    // `#fail` 会把循环还回去；收尾这几步要等进程真的退，所以再拿回来一次。
+    this.#setRef(true)
     try {
       child.stdin?.end()
     } catch {
@@ -985,6 +1047,7 @@ export class SidecarConnection {
     }
     this.#child = null
     this.#pid = null
+    untrackChild(child)
   }
 }
 

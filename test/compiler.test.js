@@ -72,6 +72,15 @@ class FakeChild extends EventEmitter {
       this.killed = true
       this.#exit(null, 'SIGTERM')
     }
+    // 常驻服务空闲时必须把事件循环还给宿主，有请求在途时必须拿回来；测试只数调用。
+    this.refs = 0
+    this.unrefs = 0
+    this.ref = () => {
+      this.refs += 1
+    }
+    this.unref = () => {
+      this.unrefs += 1
+    }
     this.handler = handler ?? defaultHandler
   }
 
@@ -456,6 +465,25 @@ test('shutdownSidecar closes the process and clears the pool', async () => {
   // 关闭之后再请求会重新起一个进程。
   await compileSnippet('/tmp/p', { code: 'print(2);' })
   assert.equal(spawned.length, 2)
+})
+
+test('a warm sidecar releases the event loop, a pending request holds it', async () => {
+  // 常驻编译服务不该让宿主进程退不出去（`node --test` 曾经因此卡满整个超时），
+  // 但有请求在等答复时必须 `ref()` 回来，否则宿主会在拿到结果前先走。
+  const spawned = installFakeRuntime()
+  const connection = new SidecarConnection({ program: '/fake/dotnet', assembly: '/fake/x.dll' })
+  await connection.start()
+
+  const child = spawned[0]
+  assert.ok(child.unrefs > 0, 'an idle sidecar must release the event loop')
+  assert.equal(child.refs, child.unrefs, 'every ref() must be paired with an unref()')
+
+  const run = connection.request('compile/snippet', { code: 'print(1);' })
+  assert.equal(child.refs, child.unrefs + 1, 'a pending request must hold the event loop')
+  await run
+  assert.equal(child.refs, child.unrefs, 'the hold is released once the answer arrives')
+
+  await connection.close()
 })
 
 test('the workspace cap evicts the least recently used process', async (t) => {
