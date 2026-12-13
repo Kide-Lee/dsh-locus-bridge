@@ -4,6 +4,26 @@
 
 ## [未发布]
 
+#### 与 DSH 0.3 对齐
+
+- **`engines.dsh` 上界放到 `<0.4.0-0`**：此前声明 `<0.3.0-0`，把 0.3 的预发布（`0.3.0-rc.1`
+  等）全部挡在门外——DSH 用 `semver.satisfies(…, { includePrerelease: true })` 判定，所以上界
+  必须写成下一个开发版号才容得下整条 0.3 线。下界仍是 `0.2.1-alpha.2`（本插件用到的最老接口）。
+  在 0.3.0-rc.1 上实测：28 个工具照常注册、`unity_status` 正常返回、工具 schema 通过 0.3.0 的
+  `dsh-tools` 校验（`scripts/validate-dsh-tools.mjs` 现在退出码 0）；工具/技能/侧栏插槽的接口
+  没有变化。
+- **校验脚本的样例参数跟上改名后的工具**：`unity_set_play_mode` / `unity_get_console_log` /
+  `unity_capture_viewport` 三个新名字加上 `unity_hot_reload` / `unity_yaml_read` /
+  `unity_yaml_search` / `unity_ref_search` / `unity_code_usages` 的必填参数，原先对不上，
+  `npm run validate` 会以「sample args rejected」失败；现在全绿。
+- **侧栏路由改用 Host 的准入结果（修掉 0.2.2-rc.2 起的静默 403）**：新版本删除了
+  `connection.requestRejection`，改由 `webServer` 在 handler 之前完成准入并把已准入的 Peer 作为
+  第三个参数传进来。旧代码读不到那个方法就返回「未拒绝」，于是**所有写请求（保存设置、资产写盘、
+  安装包）都被自己的 fence 判成 403**。现在 `admitted(req, peer)` 以 Peer 为准；没有 Peer 的旧
+  Host 才退回 `connection.requestRejection`；两者都没有时按「无法证明调用方是页面」拒绝（fail
+  closed），而不是放行。路由同时显式声明 `auth: 'required'`（0.2.2-rc.2 起的默认值，写出来是为了
+  让「页面专用」这件事看得见，旧 Host 会忽略该字段并走上面那条 fallback）。
+
 #### 与 Locus 官方对齐
 
 - **工具名对齐上游（BREAKING）**：`unity_play_mode` → `unity_set_play_mode`、`unity_console_log` →

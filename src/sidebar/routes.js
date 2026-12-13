@@ -6,8 +6,9 @@
 // becomes one fenced Host route here, and the route calls the same
 // `src/sidebar/unity-asset.js` functions the `unity_*` tools share.
 //
-// Route map (all under `/locus/api`, all same-origin, all behind the
-// browser-trust fence):
+// Route map (all under `/locus/api`, all same-origin, all behind the Host's
+// route admission — see `admitted` for the one difference between a DSH that
+// owns admission and one that still exposes `connection.requestRejection`):
 //
 //   GET  status        connection + editor state for a Session's project
 //   GET  settings      this plugin's feature switches and their effective state
@@ -186,9 +187,25 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
    */
   const settingsPathFor = (targetEnv) => settingsPath(targetEnv)
 
-  const fence = (req) => {
+  /**
+   * Whether the Host admitted this request.
+   *
+   * Two Host generations answer this, and picking the wrong one silently turns
+   * every write into a 403:
+   *
+   *   * DSH ≥0.2.2-rc.2 admits a route before its handler runs (`auth` defaults
+   *     to `required`) and passes the admitted Peer as the handler's trailing
+   *     argument. `connection.requestRejection` is gone there, so a fence built
+   *     on it would refuse everything the Host had already let through.
+   *   * Older DSH releases pass no Peer and expect the route to ask Connection.
+   *
+   * A Host that offers neither is refused: without admission or a fence there
+   * is no proof the caller is the page, and these routes write into a project.
+   */
+  const admitted = (req, peer) => {
+    if (peer) return true
     const connection = webCtx.get('connection')
-    if (!connection?.requestRejection) return false
+    if (typeof connection?.requestRejection !== 'function') return false
     return connection.requestRejection(req) === undefined
   }
 
@@ -318,8 +335,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/settings`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         const stored = readSettings(env)
         if (req.method === 'GET') {
           sendJson(res, 200, {
@@ -379,8 +396,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
       // it gets back is what it hands to the projects and skills routes.
       kind: 'exact',
       path: `${ROUTE_PREFIX}/workspaces`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (req.method !== 'GET') return methodNotAllowed(res)
         try {
           const registry = webCtx.get('workspaceRegistry')
@@ -410,8 +427,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
       // snippet runs with a skill switched on (see `ensureSkillActivation`).
       kind: 'exact',
       path: `${ROUTE_PREFIX}/skills/state`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (req.method !== 'GET') return methodNotAllowed(res)
         try {
           const stored = readSettings(env)
@@ -448,8 +465,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
       // Either way every row is a real directory probe, never a guess.
       kind: 'exact',
       path: `${ROUTE_PREFIX}/projects`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (req.method !== 'GET') return methodNotAllowed(res)
         try {
           const url = urlOf(req)
@@ -482,8 +499,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
       // plugin never launches Unity.
       kind: 'exact',
       path: `${ROUTE_PREFIX}/projects/install`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (req.method !== 'POST') return methodNotAllowed(res)
         try {
           const body = await readJsonBody(req)
@@ -527,8 +544,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/status`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (previewOff(res)) return
         if (req.method !== 'GET') return methodNotAllowed(res)
         try {
@@ -567,8 +584,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/asset`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (previewOff(res)) return
         if (req.method !== 'GET') return methodNotAllowed(res)
         try {
@@ -631,8 +648,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/asset/read`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (previewOff(res)) return
         if (req.method !== 'POST') return methodNotAllowed(res)
         try {
@@ -656,8 +673,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/asset/write`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (previewOff(res)) return
         if (req.method !== 'POST') return methodNotAllowed(res)
         try {
@@ -687,8 +704,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/asset/save`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (previewOff(res)) return
         if (req.method !== 'POST') return methodNotAllowed(res)
         try {
@@ -704,8 +721,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/asset/select`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (previewOff(res)) return
         if (req.method !== 'POST') return methodNotAllowed(res)
         try {
@@ -723,7 +740,7 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
       // three.js stays out of the main DSH client bundle.
       kind: 'exact',
       path: `${ROUTE_PREFIX}/model-viewer.js`,
-      handler: async (req, res) => {
+      handler: async (req, res, peer) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res)
         let bytes
         try {
@@ -761,8 +778,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
       // path ever comes from the browser and no bytes leave the project.
       kind: 'exact',
       path: `${ROUTE_PREFIX}/model`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (previewOff(res)) return
         if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res)
         try {
@@ -805,8 +822,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/thumb`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (previewOff(res)) return
         if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res)
         try {
@@ -830,8 +847,8 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/frame`,
-      handler: async (req, res) => {
-        if (!fence(req)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
+      handler: async (req, res, peer) => {
+        if (!admitted(req, peer)) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } })
         if (previewOff(res)) return
         if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res)
         try {
@@ -916,8 +933,16 @@ export function registerAssetRoutes(webCtx, { env = process.env, onFeaturesChang
     },
   ]
 
+  // Every route is page-only, and the page fetches it same-origin with the
+  // cookie the Host logged it in with, so the rule is `required` — which is also
+  // the Host's default since 0.2.2-rc.2. Naming it keeps the intent explicit
+  // instead of inherited, and a Host that predates the field ignores it and
+  // falls back to the handler's own `admitted` check.
   for (const route of routes) {
-    webCtx.effect(() => webCtx.webServer.register(route), `dsh-locus-bridge: ${route.path}`)
+    webCtx.effect(
+      () => webCtx.webServer.register({ auth: 'required', ...route }),
+      `dsh-locus-bridge: ${route.path}`,
+    )
   }
 
   // Route-scoped caches die with the registration.

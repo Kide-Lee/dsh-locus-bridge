@@ -14,8 +14,15 @@ import { tmpdir } from 'node:os'
 import { registerAssetRoutes, ROUTE_PREFIX } from '../src/sidebar/routes.js'
 import { HOME_ENV, readSettings, saveSettings, settingsPath } from '../src/settings.js'
 
-/** One registered route table over a throwaway settings document. */
-function fixture(t, { features = {}, preferences = {}, skills = {}, workspaces = [] } = {}) {
+/**
+ * One registered route table over a throwaway settings document.
+ *
+ * `connection: false` models a Host that owns route admission itself
+ * (≥0.2.2-rc.2): it exposes no `requestRejection` and passes the admitted Peer
+ * to the handler instead. The default models the older Host that still leases
+ * the fence to the plugin.
+ */
+function fixture(t, { features = {}, preferences = {}, skills = {}, workspaces = [], connection = true } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'locus-settings-route-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const env = { [HOME_ENV]: home }
@@ -44,7 +51,9 @@ function fixture(t, { features = {}, preferences = {}, skills = {}, workspaces =
       // the guard that runs before any Unity call. The workspace registry is the
       // one service the settings page genuinely needs.
       get: (name) => {
-        if (name === 'connection') return { requestRejection: () => undefined }
+        if (name === 'connection') {
+          return connection ? { requestRejection: () => undefined } : undefined
+        }
         if (name === 'workspaceRegistry') return registry
         return undefined
       },
@@ -57,7 +66,7 @@ function fixture(t, { features = {}, preferences = {}, skills = {}, workspaces =
   return { env, home, handlers, applied }
 }
 
-async function serve(handlers, run) {
+async function serve(handlers, run, { peer } = {}) {
   const server = createServer((req, res) => {
     const path = new URL(req.url ?? '/', 'http://x').pathname
     const route = handlers.find((entry) => entry.path === path)
@@ -66,7 +75,7 @@ async function serve(handlers, run) {
       res.end()
       return
     }
-    void route.handler(req, res)
+    void route.handler(req, res, peer)
   })
   await new Promise((done) => server.listen(0, '127.0.0.1', done))
   try {
@@ -320,5 +329,51 @@ test('POST /settings stores the Unity project choice as a string preference', as
     assert.equal(response.status, 200)
     assert.equal(payload.preferences.unityProject, 'E:/ws/Game')
     assert.equal(readSettings(env).preferences.unityProject, 'E:/ws/Game')
+  })
+})
+
+// A Host that admits routes itself (≥0.2.2-rc.2) no longer exposes
+// `connection.requestRejection`; the admitted Peer is what proves the caller.
+// Reading the missing method as "not rejected" would 403 every write on such a
+// Host, and reading it as "rejected" would refuse the page's own writes, so the
+// two halves are pinned here.
+
+test('a route registered on an admitting Host keeps requiring admission', (t) => {
+  const { handlers } = fixture(t, { connection: false })
+  for (const route of handlers) {
+    assert.equal(route.auth, 'required', `${route.path} states its admission rule`)
+  }
+})
+
+test('the admitted Peer lets a write through on an admitting Host', async (t) => {
+  const { env, handlers } = fixture(t, { connection: false })
+  await serve(
+    handlers,
+    async (base) => {
+      const response = await fetch(`${base}/settings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ features: { unity: false } }),
+      })
+      assert.equal(response.status, 200)
+      assert.equal(readSettings(env).features.unity, false)
+    },
+    { peer: { id: 'peer-1' } },
+  )
+})
+
+test('no Peer and no fence is a refusal, not a silent allow', async (t) => {
+  const { env, handlers } = fixture(t, { connection: false })
+  await serve(handlers, async (base) => {
+    for (const method of ['GET', 'POST']) {
+      const response = await fetch(`${base}/settings`, {
+        method,
+        ...(method === 'POST'
+          ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ features: { unity: false } }) }
+          : {}),
+      })
+      assert.equal(response.status, 403, method)
+    }
+    assert.equal(readSettings(env).features.unity, true, 'a refused request never reaches the document')
   })
 })

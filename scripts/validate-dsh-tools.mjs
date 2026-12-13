@@ -96,9 +96,9 @@ function sampleArgs(name) {
           },
         ],
       }
-    case 'unity_play_mode':
+    case 'unity_set_play_mode':
       return { mode: 'edit' }
-    case 'unity_console_log':
+    case 'unity_get_console_log':
       return { levels: ['warn', 'error'], limit: 50 }
     case 'unity_recompile':
       return {
@@ -141,8 +141,18 @@ function sampleArgs(name) {
         member: 'maxHealth',
         limit: 100,
       }
-    case 'unity_capture':
+    case 'unity_capture_viewport':
       return { request_editor_status: 'editing', target: 'game', max_long_edge: 1280 }
+    case 'unity_hot_reload':
+      return { paths: ['Assets/Scripts/Player.cs'] }
+    case 'unity_yaml_read':
+      return { path: 'Assets/Scenes/Main.unity' }
+    case 'unity_yaml_search':
+      return { query: 'm_Name' }
+    case 'unity_ref_search':
+      return { asset_path: 'Assets/Scenes/Main.unity', direction: 'references', max_depth: 1 }
+    case 'unity_code_usages':
+      return { file_path: 'Assets/Scripts/Player.cs' }
     case 'code_symbol_search':
       return { query: 'TakeDamage', max_results: 50 }
     case 'code_goto_definition':
